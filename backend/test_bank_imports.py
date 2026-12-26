@@ -2,9 +2,10 @@ import asyncio
 import unittest
 from datetime import datetime
 from io import BytesIO
+from urllib.error import URLError
 from unittest.mock import patch
 
-from fastapi import UploadFile
+from fastapi import HTTPException, UploadFile
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -163,6 +164,25 @@ class BankStatementImportTests(unittest.TestCase):
             [self.accounts[1].id, self.accounts[0].id],
         )
 
+    def test_usd_exchange_rate_uses_cbr_nominal_value(self):
+        response = BytesIO(
+            b'<ValCurs Date="25.12.2026"><Valute><CharCode>USD</CharCode>'
+            b'<Nominal>100</Nominal><Value>9125,00</Value></Valute></ValCurs>'
+        )
+        with patch.object(main, "urlopen", return_value=response):
+            result = main.usd_exchange_rate()
+
+        self.assertEqual(result["currency"], "USD")
+        self.assertEqual(result["rate_rub"], 91.25)
+        self.assertEqual(result["date"], "25.12.2026")
+
+    def test_usd_exchange_rate_reports_cbr_unavailable_without_fallback(self):
+        with patch.object(main, "urlopen", side_effect=URLError("offline")):
+            with self.assertRaises(HTTPException) as error:
+                main.usd_exchange_rate()
+
+        self.assertEqual(error.exception.status_code, 502)
+
     def test_transfer_is_not_counted_as_income_or_expense(self):
         result = main.transfer_between_accounts(
             main.TransferCreate(
@@ -182,6 +202,56 @@ class BankStatementImportTests(unittest.TestCase):
         )
         self.assertEqual(main.summary(self.db)["income"], 0)
         self.assertEqual(main.summary(self.db)["expense"], 0)
+
+    def test_transaction_create_edit_and_delete_update_account_balances(self):
+        transaction = main.create_transaction(
+            main.TransactionCreate(
+                title="Покупка",
+                category="Продукты",
+                amount=-100,
+                kind="expense",
+                account_id=self.accounts[0].id,
+            ),
+            self.db,
+        )
+        self.db.refresh(self.accounts[0])
+        self.assertEqual(self.accounts[0].balance, 900)
+
+        updated = main.update_transaction(
+            transaction.id,
+            main.TransactionUpdate(amount=150, kind="income", account_id=self.accounts[1].id),
+            self.db,
+        )
+        self.db.refresh(self.accounts[0])
+        self.db.refresh(self.accounts[1])
+        self.assertEqual(self.accounts[0].balance, 1000)
+        self.assertEqual(self.accounts[1].balance, 1150)
+        self.assertEqual(updated.account_id, self.accounts[1].id)
+
+        main.delete_transaction(transaction.id, self.db)
+        self.db.refresh(self.accounts[1])
+        self.assertEqual(self.accounts[1].balance, 1000)
+
+    def test_bulk_delete_transfer_reverses_balances_for_entire_group(self):
+        result = main.transfer_between_accounts(
+            main.TransferCreate(
+                from_account_id=self.accounts[0].id,
+                to_account_id=self.accounts[1].id,
+                amount=200,
+            ),
+            self.db,
+        )
+
+        deleted = main.bulk_delete_transactions(
+            main.TransactionBulkUpdate(ids=[result["transactions"][0].id]),
+            self.db,
+        )
+        self.db.refresh(self.accounts[0])
+        self.db.refresh(self.accounts[1])
+        self.assertEqual(deleted["deleted"], 2)
+        self.assertEqual(self.accounts[0].balance, 1000)
+        self.assertEqual(self.accounts[1].balance, 1000)
+        self.assertEqual(self.db.query(Transaction).count(), 0)
 
     def test_debt_and_repayment_are_recorded_and_group_deletion_reverses_balances(self):
         debt_account = Account(

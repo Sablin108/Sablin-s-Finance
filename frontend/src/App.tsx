@@ -9,6 +9,8 @@ import {
   ChevronDown,
   CircleHelp,
   Download,
+  Eye,
+  EyeOff,
   Filter,
   GripVertical,
   LayoutDashboard,
@@ -31,8 +33,12 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  ComposedChart,
+  Line,
+  LineChart,
   Pie,
   PieChart,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -145,10 +151,32 @@ type BrokerPortfolio = {
     currency: string;
     yield_rub: number;
   }[];
+  recent_operations?: {
+    id: string;
+    account_name: string;
+    date: string;
+    description: string;
+    instrument_id: string;
+    amount: number;
+    currency: string;
+  }[];
   total_value_rub: number;
   total_yield_rub: number;
   total_cost_rub: number;
 };
+
+type BrokerOperation = {
+  id: string;
+  account_id: string;
+  account_name: string;
+  date: string;
+  description: string;
+  instrument_id: string;
+  amount: number;
+  currency: string;
+};
+
+const operationPageSize = 30;
 
 const emptySummary: Summary = {
   balance: 0,
@@ -163,13 +191,18 @@ const emptySummary: Summary = {
 const accountColors = ["#8b5cf6", "#2563eb", "#0f9f8f", "#16a34a", "#eab308", "#f97316", "#ef4444", "#ec4899"];
 const categoryColors = ["#8b5cf6", "#2563eb", "#0f9f8f", "#16a34a", "#eab308", "#f97316", "#ef4444", "#ec4899"];
 
+let financialAmountsHidden = false;
+
 const formatMoney = (value: number, currency = "RUB") =>
-  new Intl.NumberFormat("ru-RU", {
-    style: "currency",
-    currency,
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(value);
+  financialAmountsHidden
+    ? `*** ${currency === "RUB" ? "₽" : currency === "USD" ? "$" : currency}`
+    : new Intl.NumberFormat("ru-RU", {
+      style: "currency",
+      currency,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(value);
+const visibleMoneySign = (sign: string) => financialAmountsHidden ? "" : sign;
 
 const evaluateAmountExpression = (value: string): number | null => {
   const expression = value.replace(/[\s\u00a0]/g, "").replace(/,/g, ".");
@@ -246,6 +279,15 @@ const accountGroup = (account: Account) => {
 
 function App() {
   const [dark, setDark] = useState(true);
+  const [privacyMode, setPrivacyMode] = useState(false);
+  const [dashboardPeriod, setDashboardPeriod] = useState<"month" | "previous_month" | "year">("month");
+  const [displayCurrency, setDisplayCurrency] = useState<"RUB" | "USD">("RUB");
+  const [usdRate, setUsdRate] = useState<number | null>(null);
+  const [usdRateDate, setUsdRateDate] = useState<string | null>(null);
+  const [usdRateError, setUsdRateError] = useState("");
+  const [monthlyBudget, setMonthlyBudget] = useState<number | null>(null);
+  const [monthlyBudgetInput, setMonthlyBudgetInput] = useState("");
+  const [monthlyBudgetError, setMonthlyBudgetError] = useState("");
   const [summary, setSummary] = useState<Summary>(emptySummary);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [assets, setAssets] = useState<Asset[]>([]);
@@ -299,6 +341,11 @@ function App() {
   const [brokerPortfolioLoading, setBrokerPortfolioLoading] = useState(false);
   const [brokerPortfolioError, setBrokerPortfolioError] = useState("");
   const [brokerRefreshKey, setBrokerRefreshKey] = useState(0);
+  const [investmentPage, setInvestmentPage] = useState<"portfolio" | "operations">("portfolio");
+  const [brokerOperations, setBrokerOperations] = useState<BrokerOperation[]>([]);
+  const [brokerOperationsLoading, setBrokerOperationsLoading] = useState(false);
+  const [brokerOperationsError, setBrokerOperationsError] = useState("");
+  const [brokerOperationsPage, setBrokerOperationsPage] = useState(1);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState("");
   const [backupError, setBackupError] = useState("");
@@ -331,6 +378,49 @@ function App() {
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
   }, [dark]);
+
+  useEffect(() => {
+    financialAmountsHidden = privacyMode;
+  }, [privacyMode]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/exchange-rate/usd", { signal: controller.signal })
+      .then(async (response) => {
+        const body = await response.json().catch(() => null) as { rate_rub?: number; date?: string; detail?: string } | null;
+        if (!response.ok || !body || typeof body.rate_rub !== "number") {
+          throw new Error(body?.detail || `Не удалось получить курс ЦБ РФ (ошибка ${response.status})`);
+        }
+        return { rate_rub: body.rate_rub, date: body.date || null };
+      })
+      .then((rate) => {
+        if (controller.signal.aborted) return;
+        setUsdRate(rate.rate_rub);
+        setUsdRateDate(rate.date || null);
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setUsdRateError(error instanceof Error ? error.message : "Не удалось получить курс ЦБ РФ");
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    try {
+      const savedBudget = window.localStorage.getItem("sablins-finance-monthly-budget-rub");
+      if (savedBudget === null) return;
+      const amount = Number(savedBudget);
+      if (!Number.isFinite(amount) || amount < 0) {
+        setMonthlyBudgetError("Сохранённый лимит расходов некорректен");
+        return;
+      }
+      setMonthlyBudget(amount);
+      setMonthlyBudgetInput(savedBudget);
+    } catch (error) {
+      setMonthlyBudgetError(error instanceof Error ? error.message : "Не удалось загрузить сохранённый лимит расходов");
+    }
+  }, []);
 
   useEffect(() => {
     Promise.all([
@@ -399,6 +489,39 @@ function App() {
   }, [activeNav, brokerConfigured, brokerRefreshKey]);
 
   useEffect(() => {
+    if (activeNav !== "Инвестиции" || investmentPage !== "operations" || !brokerConfigured) {
+      return;
+    }
+
+    const controller = new AbortController();
+    setBrokerOperationsLoading(true);
+    setBrokerOperationsError("");
+    fetch("/api/broker/operations", { signal: controller.signal })
+      .then(async (response) => {
+        const body = await response.json().catch(() => null) as BrokerOperation[] | { detail?: string } | null;
+        if (!response.ok) {
+          throw new Error(body && !Array.isArray(body) && body.detail
+            ? body.detail
+            : `Не удалось загрузить операции портфеля (ошибка ${response.status})`);
+        }
+        if (!Array.isArray(body)) throw new Error("T-Invest API вернул некорректный список операций");
+        return body;
+      })
+      .then((operations) => {
+        if (controller.signal.aborted) return;
+        setBrokerOperations(operations);
+        setBrokerOperationsPage(1);
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setBrokerOperationsError(error instanceof Error ? error.message : "Не удалось загрузить операции портфеля");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setBrokerOperationsLoading(false);
+      });
+    return () => controller.abort();
+  }, [activeNav, brokerConfigured, brokerRefreshKey, investmentPage]);
+
+  useEffect(() => {
     if (!selectedAccount) {
       setStatementImports([]);
       return;
@@ -429,6 +552,17 @@ function App() {
   async function refreshSummary() {
     const response = await fetch("/api/summary");
     if (response.ok) setSummary(await response.json());
+  }
+
+  async function refreshAccounts() {
+    const response = await fetch("/api/accounts");
+    if (response.ok) {
+      const updatedAccounts: Account[] = await response.json();
+      setAccounts(updatedAccounts);
+      setSelectedAccount((current) => current
+        ? updatedAccounts.find((account) => account.id === current.id) || current
+        : null);
+    }
   }
 
   async function reorderAccounts(draggedId: number, targetId: number) {
@@ -927,7 +1061,7 @@ function App() {
       setTransactionModalOpen(false);
       setEditingTransaction(null);
       setPendingCategoryAssignment(null);
-      refreshSummary();
+      await Promise.all([refreshAccounts(), refreshSummary()]);
     } catch (error) {
       setTransactionSaveError(error instanceof Error ? error.message : "Не удалось связаться с сервером");
       setTransactionModalOpen(true);
@@ -952,17 +1086,7 @@ function App() {
         ? item.transfer_group_id !== transaction.transfer_group_id
         : item.id !== transaction.id));
       setSelectedTransactions((current) => current.filter((id) => id !== transaction.id));
-      if (transaction.transfer_group_id) {
-        const accountsResponse = await fetch("/api/accounts");
-        if (accountsResponse.ok) {
-          const updatedAccounts: Account[] = await accountsResponse.json();
-          setAccounts(updatedAccounts);
-          setSelectedAccount((current) => current
-            ? updatedAccounts.find((account) => account.id === current.id) || current
-            : null);
-        }
-      }
-      refreshSummary();
+      await Promise.all([refreshAccounts(), refreshSummary()]);
     }
   }
 
@@ -981,7 +1105,7 @@ function App() {
       const fresh = await fetch("/api/transactions");
       if (fresh.ok) setTransactions(await fresh.json());
       setSelectedTransactions([]);
-      refreshSummary();
+      await Promise.all([refreshAccounts(), refreshSummary()]);
     }
   }
 
@@ -1071,17 +1195,39 @@ function App() {
   );
   const overviewData = useMemo(() => {
     const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-
-    const monthTransactions = transactions.filter((transaction) => new Date(transaction.date) >= monthStart);
-    const income = monthTransactions
+    const currentYearStart = new Date(now.getFullYear(), 0, 1);
+    const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const selectedMonth = dashboardPeriod === "previous_month"
+      ? new Date(now.getFullYear(), now.getMonth() - 1, 1)
+      : currentMonthStart;
+    const selectedMonthEnd = new Date(selectedMonth.getFullYear(), selectedMonth.getMonth() + 1, 1);
+    const selectedPeriodLabel = dashboardPeriod === "year"
+      ? `Год ${now.getFullYear()}`
+      : selectedMonth.toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
+    const periodTransactions = transactions.filter((transaction) => {
+      const date = new Date(transaction.date);
+      return dashboardPeriod === "year"
+        ? date >= currentYearStart && date < new Date(now.getFullYear() + 1, 0, 1)
+        : date >= selectedMonth && date < selectedMonthEnd;
+    });
+    const income = periodTransactions
       .filter((transaction) => transaction.kind === "income")
       .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
-    const expense = monthTransactions
+    const expense = periodTransactions
       .filter((transaction) => transaction.kind === "expense")
       .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
     const cashFlow = income - expense;
     const savingsRate = income > 0 ? (cashFlow / income) * 100 : 0;
+    const annualTransactions = transactions.filter((transaction) => {
+      const date = new Date(transaction.date);
+      return date >= currentYearStart && date < new Date(now.getFullYear() + 1, 0, 1);
+    });
+    const annualIncome = annualTransactions
+      .filter((transaction) => transaction.kind === "income")
+      .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
+    const annualExpense = annualTransactions
+      .filter((transaction) => transaction.kind === "expense")
+      .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
 
     const accountAssets = accounts
       .filter((account) => account.include_in_total && !account.archived)
@@ -1093,43 +1239,157 @@ function App() {
       .reduce((sum, account) => sum + Math.abs(account.balance), 0);
     const investmentValue = brokerPortfolio?.total_value_rub
       ?? assets.reduce((sum, asset) => sum + asset.quantity * asset.current_price, 0);
-    const netWorth = accountAssets - liabilities + investmentValue;
+    const totalAssets = accountAssets + investmentValue;
+    const netWorth = totalAssets - liabilities;
     const liquidFunds = accounts
       .filter((account) => account.is_liquid && !account.archived)
-      .reduce((sum, account) => sum + account.balance, 0) + investmentValue;
+      .reduce((sum, account) => sum + account.balance, 0);
+    const averageMonthlyExpense = Array.from({ length: 6 }, (_, index) => {
+      const monthStart = new Date(now.getFullYear(), now.getMonth() - index - 1, 1);
+      const monthEnd = new Date(monthStart.getFullYear(), monthStart.getMonth() + 1, 1);
+      return transactions
+        .filter((transaction) => {
+          const date = new Date(transaction.date);
+          return date >= monthStart && date < monthEnd && transaction.kind === "expense";
+        })
+        .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
+    }).reduce((sum, value) => sum + value, 0) / 6;
 
-    const monthly = Array.from({ length: 12 }, (_, index) => {
-      const date = new Date(now.getFullYear(), now.getMonth() - (11 - index), 1);
-      const monthTransactionsForChart = transactions.filter((transaction) => {
-        const transactionDate = new Date(transaction.date);
-        return transactionDate.getFullYear() === date.getFullYear()
-          && transactionDate.getMonth() === date.getMonth();
+    const chartData = Array.from({ length: 12 }, (_, index) => {
+      const monthStart = new Date(now.getFullYear(), now.getMonth() - 11 + index, 1);
+      const monthEnd = new Date(monthStart.getFullYear(), monthStart.getMonth() + 1, 1);
+      const monthTransactions = transactions.filter((transaction) => {
+        const date = new Date(transaction.date);
+        return date >= monthStart && date < monthEnd;
       });
       return {
-        month: date.toLocaleDateString("ru-RU", { month: "short" }),
-        income: monthTransactionsForChart
+        label: monthStart.toLocaleDateString("ru-RU", { month: "short" }).replace(/\.$/, "").replace(/^./, (letter) => letter.toLocaleUpperCase("ru-RU")).slice(0, 3),
+        income: monthTransactions
           .filter((transaction) => transaction.kind === "income")
           .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0),
-        expense: monthTransactionsForChart
+        expense: monthTransactions
           .filter((transaction) => transaction.kind === "expense")
           .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0),
       };
     });
+    const monthlyRangeStart = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+    const monthlyRangeEnd = new Date(now.getFullYear(), now.getMonth(), 1);
+    const monthlyRangeLabel = monthlyRangeStart.getFullYear() === monthlyRangeEnd.getFullYear()
+      ? `${monthlyRangeStart.toLocaleDateString("ru-RU", { month: "long" })} — ${monthlyRangeEnd.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}`
+      : `${monthlyRangeStart.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })} — ${monthlyRangeEnd.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}`;
+    const getTrend = (key: "income" | "expense") => {
+      const values = chartData.map((item) => item[key]);
+      const average = values.reduce((sum, value) => sum + value, 0) / Math.max(values.length, 1);
+      const midpoint = (values.length - 1) / 2;
+      const denominator = values.reduce((sum, _value, index) => sum + (index - midpoint) ** 2, 0);
+      const slope = denominator
+        ? values.reduce((sum, value, index) => sum + (index - midpoint) * (value - average), 0) / denominator
+        : 0;
+      return values.map((_value, index) => average + slope * (index - midpoint));
+    };
+    const incomeTrend = getTrend("income");
+    const expenseTrend = getTrend("expense");
+    const monthly = chartData.map((item, index) => ({
+      ...item,
+      incomeTrend: incomeTrend[index],
+      expenseTrend: expenseTrend[index],
+    }));
 
     const expenseByCategory = new Map<string, number>();
-    monthTransactions
+    periodTransactions
       .filter((transaction) => transaction.kind === "expense")
       .forEach((transaction) => {
         const category = transaction.category || "Без категории";
         expenseByCategory.set(category, (expenseByCategory.get(category) || 0) + Math.abs(transaction.amount));
       });
-    const expenseCategories = [...expenseByCategory.entries()]
+    const rankedExpenseCategories = [...expenseByCategory.entries()]
       .map(([name, value], index) => ({
         name,
         value,
         color: categories.find((category) => category.name === name)?.color || categoryColors[index % categoryColors.length],
       }))
       .sort((left, right) => right.value - left.value);
+    const otherCategories = rankedExpenseCategories.slice(5);
+    const expenseCategories = rankedExpenseCategories.length > 6
+      ? [
+        ...rankedExpenseCategories.slice(0, 5),
+        {
+          name: "Другие категории",
+          value: otherCategories.reduce((sum, item) => sum + item.value, 0),
+          color: "#71717a",
+        },
+      ]
+      : rankedExpenseCategories.slice(0, 6);
+
+    const paceStart = dashboardPeriod === "year" ? currentYearStart : selectedMonth;
+    const daysInYear = new Date(now.getFullYear(), 1, 29).getDate() === 29 ? 366 : 365;
+    const paceDayCount = dashboardPeriod === "year"
+      ? daysInYear
+      : new Date(selectedMonth.getFullYear(), selectedMonth.getMonth() + 1, 0).getDate();
+    const monthlyPlan = monthlyBudget ?? averageMonthlyExpense;
+    const periodBudget = monthlyPlan * (dashboardPeriod === "year" ? 12 : 1);
+    const expensesByDate = new Map<string, number>();
+    periodTransactions
+      .filter((transaction) => transaction.kind === "expense")
+      .forEach((transaction) => {
+        const key = dateKey(new Date(transaction.date));
+        expensesByDate.set(key, (expensesByDate.get(key) || 0) + Math.abs(transaction.amount));
+      });
+    let runningExpense = 0;
+    const pace = Array.from({ length: paceDayCount }, (_, index) => {
+      const date = new Date(paceStart.getFullYear(), paceStart.getMonth(), paceStart.getDate() + index);
+      runningExpense += expensesByDate.get(dateKey(date)) || 0;
+      const dayNumber = index + 1;
+      return {
+        dayIndex: dayNumber,
+        day: dashboardPeriod === "year" && date.getDate() === 1
+          ? date.toLocaleDateString("ru-RU", { month: "short" })
+          : String(dayNumber),
+        isToday: dateKey(date) === dateKey(now),
+        isElapsed: date <= now,
+        actual: date <= now ? runningExpense : null,
+        ideal: (periodBudget * dayNumber) / paceDayCount,
+      };
+    });
+    const paceTodayDayIndex = pace.find((item) => item.isToday)?.dayIndex ?? null;
+    const paceActual = [...pace].reverse().find((item) => item.isElapsed)?.actual ?? 0;
+    const paceOverBudget = paceActual > periodBudget;
+    const paceYAxisStep = Math.max(1000, Math.ceil(Math.max(paceActual, periodBudget) / 4 / 5000) * 5000);
+    const paceYAxisMax = Math.max(paceYAxisStep, Math.ceil(Math.max(paceActual, periodBudget) / paceYAxisStep) * paceYAxisStep);
+    const paceYAxisTicks = Array.from(
+      { length: Math.floor(paceYAxisMax / paceYAxisStep) + 1 },
+      (_, index) => index * paceYAxisStep,
+    );
+
+    const calendarStart = dashboardPeriod === "year" ? currentYearStart : selectedMonth;
+    const calendarDayCount = dashboardPeriod === "year"
+      ? daysInYear
+      : new Date(selectedMonth.getFullYear(), selectedMonth.getMonth() + 1, 0).getDate();
+    const calendarOffset = (calendarStart.getDay() + 6) % 7;
+    const calendarDays = Array.from({ length: calendarDayCount }, (_, index) => {
+      const date = new Date(calendarStart.getFullYear(), calendarStart.getMonth(), calendarStart.getDate() + index);
+      const key = dateKey(date);
+      const dayTransactions = periodTransactions.filter((transaction) => dateKey(new Date(transaction.date)) === key);
+      return {
+        key,
+        day: date.getDate(),
+        week: Math.floor((calendarOffset + index) / 7),
+        weekday: (calendarOffset + index) % 7,
+        expense: dayTransactions
+          .filter((transaction) => transaction.kind === "expense")
+          .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0),
+        income: dayTransactions.some((transaction) => transaction.kind === "income"),
+      };
+    });
+    const calendarWeekCount = Math.ceil((calendarOffset + calendarDayCount) / 7);
+    const maximumDailyExpense = Math.max(...calendarDays.map((day) => day.expense), 0);
+    const noSpendDays = calendarDays.filter((day) => {
+      const date = new Date(`${day.key}T00:00:00`);
+      return date <= now && day.expense === 0;
+    }).length;
+    const recentTransactions = [...periodTransactions]
+      .sort((left, right) => new Date(right.date).getTime() - new Date(left.date).getTime())
+      .slice(0, 7);
 
     const netWorthHistory = Array.from({ length: 6 }, (_, index) => {
       const date = new Date(now.getFullYear(), now.getMonth() - (5 - index), 1);
@@ -1150,11 +1410,10 @@ function App() {
       };
     });
 
-    const previousMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
     const previousMonthNetWorth = netWorth - transactions
       .filter((transaction) => {
         const date = new Date(transaction.date);
-        return date >= monthStart;
+        return date >= currentMonthStart;
       })
       .reduce((sum, transaction) => {
         if (transaction.kind === "income") return sum + Math.abs(transaction.amount);
@@ -1170,15 +1429,84 @@ function App() {
       expense,
       cashFlow,
       savingsRate,
+      selectedPeriodLabel,
+      annualIncome,
+      annualExpense,
+      annualNet: annualIncome - annualExpense,
       netWorth,
+      totalAssets,
+      liabilities,
       liquidFunds,
+      liquidAndInvestments: liquidFunds + investmentValue,
+      investmentValue,
+      averageMonthlyExpense,
+      monthlyPlan,
+      runway: averageMonthlyExpense > 0 ? liquidFunds / averageMonthlyExpense : null,
       monthly,
+      monthlyRangeLabel,
       expenseCategories,
+      otherCategoryNames: otherCategories.map((item) => item.name),
+      pace,
+      paceTodayDayIndex,
+      paceActual,
+      paceOverBudget,
+      paceYAxisMax,
+      paceYAxisTicks,
+      periodBudget,
+      calendarDays,
+      calendarOffset,
+      calendarWeekCount,
+      maximumDailyExpense,
+      noSpendDays,
+      recentTransactions,
       netWorthHistory,
       previousChange,
-      previousMonthLabel: previousMonth.toLocaleDateString("ru-RU", { month: "long" }),
     };
-  }, [accounts, assets, brokerPortfolio, categories, transactions]);
+  }, [accounts, assets, brokerPortfolio, categories, dashboardPeriod, monthlyBudget, transactions]);
+  const overviewMoney = (value: number) => displayCurrency === "USD" && usdRate
+    ? formatMoney(value / usdRate, "USD")
+    : formatMoney(value, "RUB");
+  const overviewAxisValue = (value: number) => financialAmountsHidden
+    ? "***"
+    : new Intl.NumberFormat("ru-RU", {
+      notation: "compact",
+      maximumFractionDigits: 1,
+    }).format(displayCurrency === "USD" && usdRate ? value / usdRate : value);
+  function updateMonthlyBudget(value: string) {
+    setMonthlyBudgetInput(value);
+    setMonthlyBudgetError("");
+    if (value.trim() === "") {
+      setMonthlyBudget(null);
+      try {
+        window.localStorage.removeItem("sablins-finance-monthly-budget-rub");
+      } catch (error) {
+        setMonthlyBudgetError(error instanceof Error ? error.message : "Не удалось удалить сохранённый лимит");
+      }
+      return;
+    }
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount < 0) {
+      setMonthlyBudgetError("Введите неотрицательный лимит расходов");
+      return;
+    }
+    setMonthlyBudget(amount);
+    try {
+      window.localStorage.setItem("sablins-finance-monthly-budget-rub", String(amount));
+    } catch (error) {
+      setMonthlyBudgetError(error instanceof Error ? error.message : "Не удалось сохранить лимит расходов");
+    }
+  }
+  function openExpenseCategory(category: string) {
+    setCategoryFilter(category === "Другие категории" ? "__other__" : category === "Без категории" ? "" : category);
+    setKindFilter("expense");
+    setPeriodPreset(dashboardPeriod === "year"
+      ? "year"
+      : dashboardPeriod === "previous_month" ? "last_month" : "month");
+    setAccountFilter("all");
+    setTransactionSearch("");
+    setOperationPage(1);
+    setActiveNav("Операции");
+  }
   const filteredTransactions = useMemo(() => {
     const now = new Date();
     let from: Date | null = null;
@@ -1206,7 +1534,9 @@ function App() {
       if (to && date > to) return false;
       if (kindFilter !== "all" && transaction.kind !== kindFilter) return false;
       if (accountFilter !== "all" && String(transaction.account_id ?? "") !== accountFilter) return false;
-      if (categoryFilter !== "all" && (categoryFilter === ""
+      if (categoryFilter === "__other__"
+        && !overviewData.otherCategoryNames.includes(transaction.category || "Без категории")) return false;
+      if (categoryFilter !== "all" && categoryFilter !== "__other__" && (categoryFilter === ""
         ? !isUncategorizedTransaction(transaction)
         : transaction.category !== categoryFilter)) return false;
       if (search) {
@@ -1215,8 +1545,7 @@ function App() {
       }
       return true;
     }).sort((left, right) => new Date(right.date).getTime() - new Date(left.date).getTime());
-  }, [transactions, periodPreset, dateFrom, dateTo, kindFilter, accountFilter, categoryFilter, transactionSearch]);
-  const operationPageSize = 30;
+  }, [transactions, periodPreset, dateFrom, dateTo, kindFilter, accountFilter, categoryFilter, transactionSearch, overviewData.otherCategoryNames]);
   const operationPageCount = Math.max(1, Math.ceil(filteredTransactions.length / operationPageSize));
   const currentOperationPage = Math.min(operationPage, operationPageCount);
   const paginatedTransactions = filteredTransactions.slice(
@@ -1228,6 +1557,22 @@ function App() {
     { length: Math.min(5, operationPageCount) },
     (_, index) => operationPageWindowStart + index,
   );
+  const operationPageWindowEnd = operationPageWindowStart + operationPageNumbers.length - 1;
+  const brokerOperationsPageCount = Math.max(1, Math.ceil(brokerOperations.length / operationPageSize));
+  const currentBrokerOperationsPage = Math.min(brokerOperationsPage, brokerOperationsPageCount);
+  const paginatedBrokerOperations = brokerOperations.slice(
+    (currentBrokerOperationsPage - 1) * operationPageSize,
+    currentBrokerOperationsPage * operationPageSize,
+  );
+  const brokerOperationsPageWindowStart = Math.max(1, Math.min(currentBrokerOperationsPage - 2, brokerOperationsPageCount - 4));
+  const brokerOperationsPageNumbers = Array.from(
+    { length: Math.min(5, brokerOperationsPageCount) },
+    (_, index) => brokerOperationsPageWindowStart + index,
+  );
+  const brokerOperationsPageWindowEnd = brokerOperationsPageWindowStart + brokerOperationsPageNumbers.length - 1;
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeNav]);
   useEffect(() => {
     setOperationPage(1);
   }, [periodPreset, dateFrom, dateTo, kindFilter, accountFilter, categoryFilter, transactionSearch]);
@@ -1314,6 +1659,10 @@ function App() {
     });
   }, [selectedAccount, selectedAccountTransactions]);
 
+  const today = new Date();
+  const previousMonthLabel = new Date(today.getFullYear(), today.getMonth() - 1, 1)
+    .toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
+  const currentMonthLabel = today.toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
   const titleMap: Record<string, string> = {
     "Обзор": "Финансовый обзор",
     "Счета": "Счета",
@@ -1321,7 +1670,6 @@ function App() {
     "Операции": "Операции",
     "Аналитика": "Аналитика",
     "Настройки": "Настройки",
-    "Помощь": "Помощь",
   };
 
   return (
@@ -1343,7 +1691,6 @@ function App() {
         </nav>
         <div className="mt-auto space-y-1">
           <NavItem icon={<Settings size={18} />} label="Настройки" active={activeNav === "Настройки"} onClick={() => setActiveNav("Настройки")} />
-          <NavItem icon={<CircleHelp size={18} />} label="Помощь" active={activeNav === "Помощь"} onClick={() => setActiveNav("Помощь")} />
           <div className="mt-4 border-t border-zinc-200 px-2 pt-4 text-xs text-zinc-500 dark:border-white/[0.07]">
             Личный аккаунт
           </div>
@@ -1351,9 +1698,41 @@ function App() {
       </aside>
 
       <main className="md:ml-[248px]">
-        <header className="sticky top-0 z-20 flex h-[72px] items-center justify-between border-b border-[#eaecf0] bg-white/90 px-4 backdrop-blur-xl md:px-7 dark:border-white/[0.07] dark:bg-[#09090b]/85">
-          <div />
-          <div className="flex items-center gap-2">
+        <header className="sticky top-0 z-20 flex min-h-[72px] flex-wrap items-center justify-between gap-3 border-b border-[#eaecf0] bg-white/90 px-4 py-3 backdrop-blur-xl md:px-7 dark:border-white/[0.07] dark:bg-[#09090b]/85">
+          <div className="text-sm font-medium">{titleMap[activeNav]}</div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {activeNav === "Обзор" && (
+              <>
+                <DashboardPeriodSelect
+                  value={dashboardPeriod}
+                  onChange={setDashboardPeriod}
+                  options={[
+                    { value: "month", label: currentMonthLabel },
+                    { value: "previous_month", label: previousMonthLabel },
+                    { value: "year", label: `Год ${today.getFullYear()}` },
+                  ]}
+                />
+                <div className="flex h-9 items-center rounded-lg border border-zinc-200 p-0.5 text-xs dark:border-white/[0.08]">
+                  <button onClick={() => setDisplayCurrency("RUB")} aria-pressed={displayCurrency === "RUB"} className={`h-8 rounded-md px-2 ${displayCurrency === "RUB" ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}>₽</button>
+                  <button onClick={() => setDisplayCurrency("USD")} disabled={usdRate === null} aria-pressed={displayCurrency === "USD"} title={usdRateError || (usdRate ? `Курс ЦБ РФ на ${usdRateDate}: 1 USD = ${formatMoney(usdRate)}` : "Загрузка курса ЦБ РФ")} className={`h-8 rounded-md px-2 disabled:cursor-not-allowed disabled:opacity-40 ${displayCurrency === "USD" ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}>$</button>
+                </div>
+                {displayCurrency === "USD" && usdRate !== null && <span className="hidden text-[10px] text-zinc-500 lg:inline" title={usdRateError}>ЦБ: {formatMoney(usdRate)} / $</span>}
+                {usdRateError && <span role="status" className="max-w-40 text-[10px] text-rose-500" title={usdRateError}>Курс ЦБ недоступен</span>}
+              </>
+            )}
+            <button
+              onClick={() => {
+                const next = !privacyMode;
+                financialAmountsHidden = next;
+                setPrivacyMode(next);
+              }}
+              className="grid h-9 w-9 place-items-center rounded-lg border border-zinc-200 bg-white text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.04]"
+              aria-label={privacyMode ? "Показать суммы" : "Скрыть суммы"}
+              aria-pressed={privacyMode}
+              title={privacyMode ? "Показать суммы" : "Скрыть суммы"}
+            >
+              {privacyMode ? <EyeOff size={17} /> : <Eye size={17} />}
+            </button>
             <button onClick={() => setDark((value) => !value)} className="grid h-9 w-9 place-items-center rounded-lg border border-zinc-200 bg-white text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.04]" aria-label="Сменить тему">
               {dark ? <Sun size={17} /> : <Moon size={17} />}
             </button>
@@ -1498,7 +1877,7 @@ function App() {
               <div className="grid gap-3 sm:grid-cols-3">
                 <Card><p className="text-xs text-zinc-500">Доходы</p><p className="mt-2 text-xl font-semibold text-emerald-500">{formatMoney(operationKpi.income)}</p></Card>
                 <Card><p className="text-xs text-zinc-500">Расходы</p><p className="mt-2 text-xl font-semibold text-rose-500">{formatMoney(operationKpi.expense)}</p></Card>
-                <Card><p className="text-xs text-zinc-500">Сальдо</p><p className={`mt-2 text-xl font-semibold ${operationKpi.net >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{operationKpi.net > 0 ? "+" : ""}{formatMoney(operationKpi.net)}</p></Card>
+                <Card><p className="text-xs text-zinc-500">Сальдо</p><p className={`mt-2 text-xl font-semibold ${operationKpi.net >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{visibleMoneySign(operationKpi.net > 0 ? "+" : "")}{formatMoney(operationKpi.net)}</p></Card>
               </div>
 
               <Card>
@@ -1530,7 +1909,7 @@ function App() {
                   </label>
                   <select value={kindFilter} onChange={(event) => setKindFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все типы</option><option value="income">Доход</option><option value="expense">Расход</option><option value="transfer">Перевод</option></select>
                   <select value={accountFilter} onChange={(event) => setAccountFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все счета</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select>
-                  <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все категории</option><option value="">Без категории</option>{sortedCategories.map((category) => <option key={category.id} value={category.name}>{category.parent_id ? "— " : ""}{category.name}</option>)}</select>
+                  <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все категории</option><option value="">Без категории</option><option value="__other__">Другие категории</option>{sortedCategories.map((category) => <option key={category.id} value={category.name}>{category.parent_id ? "— " : ""}{category.name}</option>)}</select>
                 </div>
               </Card>
 
@@ -1542,7 +1921,7 @@ function App() {
                     <Card key={group.key}>
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-100 px-3 py-2 text-sm dark:bg-white/[0.04]">
                         <span className="font-semibold">{group.label}</span>
-                        <span className="text-xs text-zinc-500">Итог дня: <strong className={group.total >= 0 ? "text-emerald-500" : "text-rose-500"}>{group.total > 0 ? "+" : ""}{formatMoney(group.total)}</strong></span>
+                        <span className="text-xs text-zinc-500">Итог дня: <strong className={group.total >= 0 ? "text-emerald-500" : "text-rose-500"}>{visibleMoneySign(group.total > 0 ? "+" : "")}{formatMoney(group.total)}</strong></span>
                       </div>
                       <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                         {group.transactions.map((transaction) => {
@@ -1566,7 +1945,7 @@ function App() {
                               </span>
                             </button>
                             <span className={`shrink-0 text-sm font-semibold ${uncategorized ? "text-zinc-400" : transaction.kind === "income" ? "text-emerald-500" : transaction.kind === "expense" ? "text-rose-500" : "text-zinc-500"}`}>
-                              {transaction.kind === "income" ? "+" : transaction.kind === "expense" || transaction.kind === "transfer" && transaction.amount < 0 ? "−" : transaction.kind === "transfer" ? "+" : ""}{formatMoney(Math.abs(transaction.amount))}
+                              {visibleMoneySign(transaction.kind === "income" ? "+" : transaction.kind === "expense" || transaction.kind === "transfer" && transaction.amount < 0 ? "−" : transaction.kind === "transfer" ? "+" : "")}{formatMoney(Math.abs(transaction.amount))}
                             </span>
                             <button onClick={() => deleteTransaction(transaction)} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500" aria-label="Удалить операцию"><Trash2 size={15} /></button>
                           </div>
@@ -1587,10 +1966,15 @@ function App() {
               <div className="flex flex-wrap items-end justify-between gap-3">
                 <div>
                   <h1 className="text-2xl font-semibold">Инвестиции</h1>
-                  <p className="mt-1 text-sm text-zinc-500">Портфели и позиции из T-Invest</p>
+                  <p className="mt-1 text-sm text-zinc-500">{investmentPage === "portfolio" ? "Портфели и позиции из T-Invest" : "История операций брокерских счетов T-Invest"}</p>
                 </div>
-                {brokerConfigured && <button onClick={() => setBrokerRefreshKey((key) => key + 1)} disabled={brokerPortfolioLoading} className="h-9 rounded-lg border border-zinc-200 px-3 text-sm disabled:opacity-50 dark:border-white/[0.08]">{brokerPortfolioLoading ? "Обновление..." : "Обновить данные"}</button>}
+                {brokerConfigured && <button onClick={() => setBrokerRefreshKey((key) => key + 1)} disabled={investmentPage === "operations" ? brokerOperationsLoading : brokerPortfolioLoading} className="h-9 rounded-lg border border-zinc-200 px-3 text-sm disabled:opacity-50 dark:border-white/[0.08]">{(investmentPage === "operations" ? brokerOperationsLoading : brokerPortfolioLoading) ? "Обновление..." : "Обновить данные"}</button>}
               </div>
+              <div className="flex gap-2 border-b border-zinc-200 dark:border-white/[0.08]">
+                <button onClick={() => setInvestmentPage("portfolio")} aria-current={investmentPage === "portfolio" ? "page" : undefined} className={`border-b-2 px-3 py-2 text-sm ${investmentPage === "portfolio" ? "border-[#10a37f] font-medium text-[#10a37f]" : "border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"}`}>Портфель</button>
+                <button onClick={() => setInvestmentPage("operations")} aria-current={investmentPage === "operations" ? "page" : undefined} className={`border-b-2 px-3 py-2 text-sm ${investmentPage === "operations" ? "border-[#10a37f] font-medium text-[#10a37f]" : "border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"}`}>Операции</button>
+              </div>
+              <div hidden={investmentPage === "operations"}>
               {!brokerConfigured ? (
                 <Card>
                   <div className="py-8 text-center">
@@ -1611,7 +1995,7 @@ function App() {
                   <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                     <Card><p className="text-xs text-zinc-500">Стоимость портфелей</p><p className="mt-2 text-xl font-semibold">{formatMoney(brokerPortfolio.total_value_rub)}</p></Card>
                     <Card><p className="text-xs text-zinc-500">Расчётная стоимость покупки</p><p className="mt-2 text-xl font-semibold">{formatMoney(brokerPortfolio.total_cost_rub)}</p></Card>
-                    <Card><p className="text-xs text-zinc-500">Ожидаемая доходность</p><p className={`mt-2 text-xl font-semibold ${brokerPortfolio.total_yield_rub >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{brokerPortfolio.total_yield_rub > 0 ? "+" : ""}{formatMoney(brokerPortfolio.total_yield_rub)}</p></Card>
+                    <Card><p className="text-xs text-zinc-500">Ожидаемая доходность</p><p className={`mt-2 text-xl font-semibold ${brokerPortfolio.total_yield_rub >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{visibleMoneySign(brokerPortfolio.total_yield_rub > 0 ? "+" : "")}{formatMoney(brokerPortfolio.total_yield_rub)}</p></Card>
                     <Card><p className="text-xs text-zinc-500">Счета · позиции</p><p className="mt-2 text-xl font-semibold">{brokerPortfolio.accounts.length} · {brokerPortfolio.positions.length}</p></Card>
                   </div>
                   {brokerPortfolio.accounts.length > 0 && (
@@ -1620,7 +2004,7 @@ function App() {
                         <Card key={account.id}>
                           <p className="truncate text-sm font-medium">{account.name}</p>
                           <p className="mt-2 text-lg font-semibold">{formatMoney(account.value_rub)}</p>
-                          <p className={`mt-1 text-xs ${account.yield_rub >= 0 ? "text-emerald-500" : "text-rose-500"}`}>Доходность: {account.yield_rub > 0 ? "+" : ""}{formatMoney(account.yield_rub)}</p>
+                          <p className={`mt-1 text-xs ${account.yield_rub >= 0 ? "text-emerald-500" : "text-rose-500"}`}>Доходность: {visibleMoneySign(account.yield_rub > 0 ? "+" : "")}{formatMoney(account.yield_rub)}</p>
                         </Card>
                       ))}
                     </div>
@@ -1646,7 +2030,7 @@ function App() {
                                 <td className="py-3 pr-3 text-right">{new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 4 }).format(position.quantity)}</td>
                                 <td className="py-3 pr-3 text-right">{formatMoney(position.current_price, position.currency)}</td>
                                 <td className="py-3 pr-3 text-right">{formatMoney(position.market_value, position.currency)}</td>
-                                <td className={`py-3 text-right ${position.yield_rub >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{position.yield_rub > 0 ? "+" : ""}{formatMoney(position.yield_rub)}</td>
+                                <td className={`py-3 text-right ${position.yield_rub >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{visibleMoneySign(position.yield_rub > 0 ? "+" : "")}{formatMoney(position.yield_rub)}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -1657,6 +2041,59 @@ function App() {
                 </>
               ) : (
                 <Card><p className="py-10 text-center text-sm text-zinc-500">Портфель ещё не загружен</p></Card>
+              )}
+              </div>
+              {investmentPage === "operations" && (
+                !brokerConfigured ? (
+                  <Card><div className="py-8 text-center"><p className="text-sm font-medium">Подключите T-Invest</p><p className="mt-2 text-sm text-zinc-500">Сохраните токен только для чтения в настройках, чтобы загрузить операции.</p><button onClick={() => setActiveNav("Настройки")} className="mt-4 h-9 rounded-lg bg-violet-600 px-4 text-sm font-medium text-white">Открыть настройки</button></div></Card>
+                ) : brokerOperationsLoading && brokerOperations.length === 0 ? (
+                  <Card><p className="py-10 text-center text-sm text-zinc-500">Загружаем операции…</p></Card>
+                ) : brokerOperationsError ? (
+                  <Card><p role="alert" className="text-sm text-rose-500">{brokerOperationsError}</p><button onClick={() => setBrokerRefreshKey((key) => key + 1)} className="mt-3 h-9 rounded-lg border border-zinc-200 px-3 text-sm dark:border-white/[0.08]">Повторить загрузку</button></Card>
+                ) : (
+                  <Card>
+                    <div className="flex items-center justify-between gap-3 border-b border-zinc-100 pb-3 dark:border-white/[0.06]">
+                      <h2 className="text-sm font-semibold">Все операции</h2>
+                      <span className="text-xs text-zinc-500">{brokerOperations.length} записей</span>
+                    </div>
+                    <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
+                      {paginatedBrokerOperations.map((operation) => (
+                        <div key={`${operation.account_id}-${operation.id}`} className="flex items-center gap-3 py-3">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium">{operation.description}</p>
+                            <p className="mt-0.5 truncate text-xs text-zinc-500">
+                              {new Date(operation.date).toLocaleString("ru-RU", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}
+                              {" · "}{operation.account_name}
+                              {operation.instrument_id ? ` · ${operation.instrument_id}` : ""}
+                            </p>
+                          </div>
+                          <span className={`shrink-0 text-sm font-semibold ${operation.amount > 0 ? "text-emerald-500" : operation.amount < 0 ? "text-rose-500" : "text-zinc-500"}`}>
+                            {visibleMoneySign(operation.amount > 0 ? "+" : operation.amount < 0 ? "−" : "")}{formatMoney(Math.abs(operation.amount), operation.currency)}
+                          </span>
+                        </div>
+                      ))}
+                      {brokerOperations.length === 0 && <p className="py-10 text-center text-sm text-zinc-500">Операций по брокерским счетам нет.</p>}
+                    </div>
+                    {brokerOperationsPageCount > 1 && (
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-100 pt-4 dark:border-white/[0.06]">
+                        <span className="text-xs text-zinc-500">{(currentBrokerOperationsPage - 1) * operationPageSize + 1}–{Math.min(currentBrokerOperationsPage * operationPageSize, brokerOperations.length)} из {brokerOperations.length}</span>
+                        <div className="flex items-center gap-1">
+                          {brokerOperationsPageWindowStart > 1 && <>
+                            <button onClick={() => setBrokerOperationsPage(1)} disabled={currentBrokerOperationsPage === 1} aria-label="Первая страница" className="h-8 rounded-lg border border-zinc-200 px-2 text-xs disabled:opacity-40 dark:border-white/[0.08]">1</button>
+                            {brokerOperationsPageWindowStart > 2 && <span className="px-1 text-xs text-zinc-500">…</span>}
+                          </>}
+                          <button onClick={() => setBrokerOperationsPage((page) => Math.max(1, page - 1))} disabled={currentBrokerOperationsPage === 1} className="h-8 rounded-lg border border-zinc-200 px-3 text-xs disabled:opacity-40 dark:border-white/[0.08]">Назад</button>
+                          {brokerOperationsPageNumbers.map((page) => <button key={page} onClick={() => setBrokerOperationsPage(page)} aria-current={page === currentBrokerOperationsPage ? "page" : undefined} className={`h-8 min-w-8 rounded-lg px-2 text-xs ${page === currentBrokerOperationsPage ? "bg-violet-600 text-white" : "border border-zinc-200 dark:border-white/[0.08]"}`}>{page}</button>)}
+                          {brokerOperationsPageWindowEnd < brokerOperationsPageCount && <>
+                            {brokerOperationsPageWindowEnd < brokerOperationsPageCount - 1 && <span className="px-1 text-xs text-zinc-500">…</span>}
+                            <button onClick={() => setBrokerOperationsPage(brokerOperationsPageCount)} disabled={currentBrokerOperationsPage === brokerOperationsPageCount} aria-label="Последняя страница" className="h-8 min-w-8 rounded-lg border border-zinc-200 px-2 text-xs disabled:opacity-40 dark:border-white/[0.08]">{brokerOperationsPageCount}</button>
+                          </>}
+                          <button onClick={() => setBrokerOperationsPage((page) => Math.min(brokerOperationsPageCount, page + 1))} disabled={currentBrokerOperationsPage === brokerOperationsPageCount} className="h-8 rounded-lg border border-zinc-200 px-3 text-xs disabled:opacity-40 dark:border-white/[0.08]">Далее</button>
+                        </div>
+                      </div>
+                    )}
+                  </Card>
+                )
               )}
             </section>
           )}
@@ -1730,112 +2167,294 @@ function App() {
 
           {activeNav === "Обзор" && (
             <section className="space-y-5">
-              <div className="flex flex-wrap items-end justify-between gap-3">
-                <div>
-                  <h1 className="text-2xl font-semibold">Финансовый обзор</h1>
-                  <p className="mt-1 text-sm text-zinc-500">Сводка за текущий месяц в рублях</p>
-                </div>
-                <button onClick={() => setActiveNav("Операции")} className="flex h-9 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.04]">
-                  <CalendarDays size={14} /> Текущий месяц
-                </button>
+              <div>
+                <h1 className="text-2xl font-semibold">Финансовый обзор</h1>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
-                <MetricCard label="Чистый капитал" value={formatMoney(overviewData.netWorth)} detail={`${overviewData.previousChange >= 0 ? "+" : ""}${overviewData.previousChange.toFixed(1)}% к прошлому месяцу`} icon={<WalletCards size={18} />} featured featuredTone={overviewData.netWorth >= 0 ? "positive" : "negative"} />
-                <MetricCard label="Ликвидные средства" value={formatMoney(overviewData.liquidFunds)} detail="Отмеченные счета + инвестиции" icon={<WalletCards size={18} />} positive />
-                <MetricCard label="Денежный поток" value={`${overviewData.cashFlow >= 0 ? "+" : ""}${formatMoney(overviewData.cashFlow)}`} icon={<ArrowLeftRight size={18} />} positive={overviewData.cashFlow >= 0} tone={overviewData.cashFlow >= 0 ? "positive" : "negative"} />
-                <MetricCard label="Норма сбережений" value={`${overviewData.savingsRate.toFixed(1)}%`} icon={<TrendingUp size={18} />} positive={overviewData.savingsRate >= 0} tone={overviewData.savingsRate >= 0 ? "positive" : "negative"} />
+                <MetricCard label="Чистый капитал" helpText={"Все учитываемые активы и инвестиции.\nВычитаются долги и обязательства."} value={overviewMoney(overviewData.netWorth)} detail={`${overviewData.previousChange >= 0 ? "+" : ""}${overviewData.previousChange.toFixed(1)}% к прошлому месяцу\nАктивы: ${overviewMoney(overviewData.totalAssets)} · Долги: ${overviewMoney(overviewData.liabilities)}`} icon={<WalletCards size={18} />} tone={overviewData.netWorth >= 0 ? "positive" : "negative"} />
+                <MetricCard label="Ликвидные средства" helpText={"Сумма счетов с признаком «Ликвидные средства».\nИнвестиции сюда не включены."} value={overviewMoney(overviewData.liquidFunds)} icon={<WalletCards size={18} />} positive />
+                <MetricCard label="Ликвидные средства + инвестиции" helpText={"Ликвидные счета плюс стоимость\nинвестиционного портфеля."} value={overviewMoney(overviewData.liquidAndInvestments)} icon={<WalletCards size={18} />} positive />
+                <Card>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs text-zinc-500">Итоги за {today.getFullYear()}</span>
+                      <HelpTooltip label="Итоги за год" text={`Доходы, расходы и разница между ними.\nС 1 января ${today.getFullYear()} года по текущую дату.`} />
+                    </div>
+                    <ArrowLeftRight size={18} className="text-zinc-400" />
+                  </div>
+                  <div className="mt-3 space-y-1.5 text-xs">
+                    <div className="flex justify-between gap-2"><span className="text-zinc-500">Доход</span><span className="font-medium text-emerald-500">{overviewMoney(overviewData.annualIncome)}</span></div>
+                    <div className="flex justify-between gap-2"><span className="text-zinc-500">Расход</span><span className="font-medium text-rose-500">{overviewMoney(overviewData.annualExpense)}</span></div>
+                    <div className="flex justify-between gap-2"><span className="text-zinc-500">Сальдо</span><span className={`font-medium ${overviewData.annualNet >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{visibleMoneySign(overviewData.annualNet > 0 ? "+" : "")}{overviewMoney(overviewData.annualNet)}</span></div>
+                  </div>
+                </Card>
+                <MetricCard label="Денежный поток" helpText={`Доходы минус расходы.\nПериод: ${overviewData.selectedPeriodLabel}.`} value={`${visibleMoneySign(overviewData.cashFlow > 0 ? "+" : "")}${overviewMoney(overviewData.cashFlow)}`} icon={<ArrowLeftRight size={18} />} tone={overviewData.cashFlow >= 0 ? "positive" : "negative"} />
+                <MetricCard label="Норма сбережений" helpText={`Доля дохода, оставшаяся после расходов.\nПериод: ${overviewData.selectedPeriodLabel}.`} value={`${overviewData.savingsRate.toFixed(1)}%`} icon={<TrendingUp size={18} />} tone={overviewData.savingsRate >= 0 ? "positive" : "negative"} />
                 <MetricCard
                   label="Инвестиционный портфель"
-                  value={formatMoney(brokerPortfolio?.total_value_rub ?? assets.reduce((sum, asset) => sum + asset.quantity * asset.current_price, 0))}
+                  helpText={"Текущая оценка инвестиционных активов.\nP&L показывает ожидаемую доходность."}
+                  value={overviewMoney(overviewData.investmentValue)}
                   detail={brokerPortfolio
-                    ? `P&L: ${brokerPortfolio.total_yield_rub >= 0 ? "+" : ""}${formatMoney(brokerPortfolio.total_yield_rub)}`
-                    : `P&L: ${summary.portfolio_profit >= 0 ? "+" : ""}${formatMoney(summary.portfolio_profit)}`}
+                    ? `P&L: ${visibleMoneySign(brokerPortfolio.total_yield_rub >= 0 ? "+" : "")}${overviewMoney(brokerPortfolio.total_yield_rub)}`
+                    : `P&L: ${visibleMoneySign(summary.portfolio_profit >= 0 ? "+" : "")}${overviewMoney(summary.portfolio_profit)}`}
                   detailTone={(brokerPortfolio?.total_yield_rub ?? summary.portfolio_profit) >= 0 ? "positive" : "negative"}
                   icon={<BarChart3 size={18} />}
                   positive
                 />
+                <MetricCard label="Индекс финансовой подушки" helpText={"На сколько месяцев хватит ликвидных средств.\nРасчёт использует среднемесячные расходы за 6 полных месяцев."} value={overviewData.runway === null ? "Недостаточно данных" : `${overviewData.runway.toFixed(1)} мес.`} icon={<CalendarDays size={18} />} positive={overviewData.runway !== null} />
               </div>
 
-              <div className="grid gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(300px,.75fr)]">
+              <div className="grid gap-4 xl:grid-cols-2">
                 <Card>
                   <div className="flex items-start justify-between">
-                    <CardHeader title="Доходы и расходы" subtitle="По месяцам за последние 12 месяцев" />
+                    <CardHeader title="Доходы и расходы" subtitle={`По месяцам · ${overviewData.monthlyRangeLabel}`} helpText={"Сравнение доходов и расходов по месяцам.\nПоказаны последние 12 месяцев, включая текущий.\nПунктирные линии показывают линейный тренд."} />
                     <button onClick={() => setActiveNav("Аналитика")} className="text-xs font-medium text-[#10a37f]">Аналитика</button>
                   </div>
-                  <div className="mt-5 h-[260px]">
+                  <div className="mt-3 h-[220px]">
                     <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={overviewData.monthly} barGap={4}>
+                      <ComposedChart data={overviewData.monthly} barGap={3} margin={{ top: 4, right: 4, bottom: 0, left: -12 }}>
                         <CartesianGrid vertical={false} stroke="rgba(127,127,127,.12)" />
-                        <XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 12 }} />
-                        <YAxis axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 11 }} tickFormatter={(value) => `${Math.round(Number(value) / 1000)}k`} />
-                        <Tooltip formatter={(value: number) => formatMoney(Number(value))} cursor={{ fill: "rgba(127,127,127,.05)" }} />
-                        <Bar dataKey="income" name="Доходы" fill="#10a37f" radius={[5, 5, 0, 0]} maxBarSize={28} />
-                        <Bar dataKey="expense" name="Расходы" fill="#f43f5e" radius={[5, 5, 0, 0]} maxBarSize={28} />
-                      </BarChart>
+                        <XAxis dataKey="label" axisLine={false} tickLine={false} interval={0} tick={{ fill: "#9ca3af", fontSize: 11 }} />
+                        <YAxis axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 11 }} tickFormatter={(value) => overviewAxisValue(Number(value))} />
+                        <Tooltip content={<FinanceChartTooltip dark={dark} money={overviewMoney} />} cursor={{ fill: "rgba(127,127,127,.05)" }} />
+                        <Bar dataKey="income" name="Доходы" fill="#10a37f" radius={[4, 4, 0, 0]} maxBarSize={24} />
+                        <Bar dataKey="expense" name="Расходы" fill="#f43f5e" radius={[4, 4, 0, 0]} maxBarSize={24} />
+                        <Line dataKey="incomeTrend" name="Тренд доходов" type="linear" stroke="#10a37f" strokeDasharray="5 4" strokeWidth={2} dot={false} activeDot={false} />
+                        <Line dataKey="expenseTrend" name="Тренд расходов" type="linear" stroke="#f43f5e" strokeDasharray="5 4" strokeWidth={2} dot={false} activeDot={false} />
+                      </ComposedChart>
                     </ResponsiveContainer>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-zinc-500">
+                    <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-[#10a37f]" />Доходы</span>
+                    <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-rose-500" />Расходы</span>
+                    <span className="flex items-center gap-1.5"><span className="w-4 border-t border-dashed border-zinc-500" />Линии тренда</span>
                   </div>
                 </Card>
 
                 <Card>
                   <div className="flex items-start justify-between">
-                    <CardHeader title="Расходы по категориям" subtitle="Структура за текущий месяц" />
-                    <button onClick={() => setActiveNav("Бюджет")} className="text-xs font-medium text-[#10a37f]">Бюджет</button>
+                    <CardHeader title="Динамика чистого капитала" subtitle="Оценка за последние 6 месяцев" helpText={"Изменение чистого капитала по месяцам.\nОценка учитывает текущие балансы и денежные операции."} />
+                    <div className="text-right">
+                      <p className={`text-sm font-semibold ${overviewData.previousChange >= 0 ? "text-emerald-500" : "text-rose-500"}`}>
+                        {overviewData.previousChange >= 0 ? "+" : ""}{overviewData.previousChange.toFixed(1)}%
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-zinc-400">за месяц</p>
+                    </div>
                   </div>
-                  <div className="mt-3 h-[220px]">
+                  <div className="mt-3 h-[230px]">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart data={overviewData.netWorthHistory}>
+                        <defs>
+                          <linearGradient id="netWorthGradient" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%" stopColor={overviewData.netWorth < 0 ? "#f43f5e" : "#10a37f"} stopOpacity={0.28} />
+                            <stop offset="95%" stopColor={overviewData.netWorth < 0 ? "#f43f5e" : "#10a37f"} stopOpacity={0} />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid vertical={false} stroke="rgba(127,127,127,.12)" />
+                        <XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 12 }} />
+                        <YAxis axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 11 }} tickFormatter={(value) => overviewAxisValue(Number(value))} />
+                        <Tooltip content={<FinanceChartTooltip dark={dark} money={overviewMoney} />} />
+                        <Area type="monotone" dataKey="value" name="Чистый капитал" stroke={overviewData.netWorth < 0 ? "#f43f5e" : "#10a37f"} strokeWidth={2.5} fill="url(#netWorthGradient)" />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+                </Card>
+              </div>
+
+              <div className="grid gap-4 xl:grid-cols-3">
+                <Card className="order-2">
+                  <div className="flex items-start justify-between">
+                    <CardHeader title="Расходы по категориям" subtitle={`Структура за ${overviewData.selectedPeriodLabel}`} helpText={"Распределение расходов по категориям\nза выбранный период.\nНажмите на сектор или категорию, чтобы открыть операции."} />
+                    <button onClick={() => setActiveNav("Операции")} className="text-xs font-medium text-[#10a37f]">Операции</button>
+                  </div>
+                  <div className="relative mt-1 h-[252px]">
                     {overviewData.expenseCategories.length > 0 ? (
                       <ResponsiveContainer width="100%" height="100%">
                         <PieChart>
-                          <Pie data={overviewData.expenseCategories} dataKey="value" nameKey="name" innerRadius={62} outerRadius={86} paddingAngle={2}>
-                            {overviewData.expenseCategories.map((entry) => <Cell key={entry.name} fill={entry.color} />)}
+                          <Pie data={overviewData.expenseCategories} dataKey="value" nameKey="name" innerRadius={78} outerRadius={112} paddingAngle={2} onClick={(entry) => openExpenseCategory(String(entry?.name || ""))}>
+                            {overviewData.expenseCategories.map((entry) => <Cell key={entry.name} fill={entry.color} className="cursor-pointer outline-none" />)}
                           </Pie>
-                          <Tooltip formatter={(value: number) => formatMoney(Number(value))} />
+                          <Tooltip content={<FinanceChartTooltip dark={dark} money={overviewMoney} />} />
                         </PieChart>
                       </ResponsiveContainer>
                     ) : (
                       <div className="grid h-full place-items-center text-sm text-zinc-400">Нет расходов за период</div>
                     )}
+                    {overviewData.expenseCategories.length > 0 && <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+                      <span className="text-[10px] text-zinc-500">Расходы</span>
+                      <span className="mt-1 max-w-[150px] truncate text-center text-sm font-semibold">{overviewMoney(overviewData.expense)}</span>
+                    </div>}
                   </div>
-                  <div className="space-y-2">
-                    {overviewData.expenseCategories.slice(0, 5).map((entry) => (
-                      <div key={entry.name} className="flex items-center gap-2 text-xs">
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+                    {overviewData.expenseCategories.map((entry) => (
+                      <button key={entry.name} onClick={() => openExpenseCategory(entry.name)} className="flex min-w-0 items-center gap-2 text-left text-xs" title="Показать операции этой категории">
                         <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: entry.color }} />
                         <span className="min-w-0 flex-1 truncate text-zinc-500">{entry.name}</span>
-                        <span className="font-medium">{formatMoney(entry.value)}</span>
-                      </div>
+                        <span className="shrink-0 font-medium">{overviewMoney(entry.value)}</span>
+                      </button>
                     ))}
+                  </div>
+                </Card>
+
+                <Card className="order-1">
+                  <div className="flex items-start justify-between">
+                    <CardHeader title="Последние операции" subtitle={`До 7 последних · ${overviewData.selectedPeriodLabel}`} />
+                    <button onClick={() => setActiveNav("Операции")} className="shrink-0 text-xs font-medium text-[#10a37f]">Все операции →</button>
+                  </div>
+                  <div className="mt-2 divide-y divide-zinc-100 dark:divide-white/[0.06]">
+                    {overviewData.recentTransactions.map((transaction) => {
+                      const isIncome = transaction.kind === "income";
+                      const isExpense = transaction.kind === "expense";
+                      const amountTone = isIncome ? "text-emerald-500" : isExpense ? "text-rose-500" : "text-zinc-500";
+                      return <div key={transaction.id} className="flex items-center gap-3 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium">{transaction.category || "Без категории"}</p>
+                          <p className="mt-0.5 truncate text-[10px] text-zinc-500">
+                            {new Date(transaction.date).toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}
+                            {" · "}{accountNameById.get(transaction.account_id || -1) || "Без счёта"}
+                          </p>
+                        </div>
+                        <span className={`shrink-0 text-xs font-semibold ${amountTone}`}>
+                          {visibleMoneySign(isIncome ? "+" : isExpense || transaction.amount < 0 ? "−" : "+")}{overviewMoney(Math.abs(transaction.amount))}
+                        </span>
+                      </div>;
+                    })}
+                    {overviewData.recentTransactions.length === 0 && <p className="py-8 text-center text-xs text-zinc-500">Нет операций за период</p>}
+                  </div>
+                </Card>
+
+                <Card className="order-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <CardHeader title="Последние операции по портфелю" subtitle="До 7 последних · за 30 дней" />
+                    <button onClick={() => setActiveNav("Инвестиции")} className="shrink-0 text-xs font-medium text-[#10a37f]">Портфель →</button>
+                  </div>
+                  <div className="mt-2 divide-y divide-zinc-100 dark:divide-white/[0.06]">
+                    {!brokerConfigured ? (
+                      <p className="py-8 text-center text-xs text-zinc-500">Подключите T-Invest, чтобы видеть операции.</p>
+                    ) : brokerPortfolioLoading && !brokerPortfolio ? (
+                      <p className="py-8 text-center text-xs text-zinc-500">Загружаем операции…</p>
+                    ) : brokerPortfolioError ? (
+                      <p role="status" className="py-8 text-center text-xs text-rose-500">{brokerPortfolioError}</p>
+                    ) : brokerPortfolio && !Array.isArray(brokerPortfolio.recent_operations) ? (
+                      <p role="status" className="py-8 text-center text-xs text-zinc-500">История операций не загружена. Обновите API и повторите запрос.</p>
+                    ) : brokerPortfolio?.recent_operations?.length ? (
+                      brokerPortfolio.recent_operations.map((operation) => (
+                        <div key={operation.id} className="flex items-center gap-3 py-2.5">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-medium">{operation.description}</p>
+                            <p className="mt-0.5 truncate text-[10px] text-zinc-500">
+                              {new Date(operation.date).toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}
+                              {" · "}{operation.account_name}
+                              {operation.instrument_id ? ` · ${operation.instrument_id}` : ""}
+                            </p>
+                          </div>
+                          <span className={`shrink-0 text-xs font-semibold ${operation.amount >= 0 ? "text-emerald-500" : "text-rose-500"}`}>
+                            {visibleMoneySign(operation.amount > 0 ? "+" : "")}{formatMoney(operation.amount, operation.currency)}
+                          </span>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="py-8 text-center text-xs text-zinc-500">Нет операций за последние 30 дней.</p>
+                    )}
                   </div>
                 </Card>
               </div>
 
-              <Card>
-                <div className="flex items-start justify-between">
-                  <CardHeader title="Динамика чистого капитала"                   subtitle="Рост активов за последние 6 месяцев" />
-                  <div className="text-right">
-                    <p className={`text-sm font-semibold ${overviewData.previousChange >= 0 ? "text-emerald-500" : "text-rose-500"}`}>
-                      {overviewData.previousChange >= 0 ? "+" : ""}{overviewData.previousChange.toFixed(1)}%
-                    </p>
-                    <p className="mt-0.5 text-[11px] text-zinc-400">к {overviewData.previousMonthLabel}</p>
+              <div className="grid gap-4 xl:grid-cols-2">
+                <Card>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <CardHeader
+                      title="Сравнение темпа трат"
+                      subtitle={`Потрачено ${overviewMoney(overviewData.paceActual)} из ${overviewMoney(overviewData.periodBudget)}${overviewData.paceOverBudget ? ` (+${overviewMoney(overviewData.paceActual - overviewData.periodBudget)} сверх лимита)` : ""}`}
+                      helpText={"Сопоставление фактических расходов\nс равномерным расходованием бюджета.\nПунктирная линия показывает план."}
+                    />
+                    <label className="text-[10px] text-zinc-500">Месячный лимит, ₽
+                      <input
+                        aria-label="Месячный лимит расходов в рублях"
+                        type="number"
+                        min="0"
+                        step="1000"
+                        value={privacyMode ? "" : monthlyBudgetInput}
+                        placeholder={privacyMode ? "***" : "Среднее за 6 месяцев"}
+                        disabled={privacyMode}
+                        onChange={(event) => updateMonthlyBudget(event.target.value)}
+                        className="mt-1 h-8 w-36 rounded-lg border border-zinc-200 bg-white px-2 text-xs text-zinc-900 outline-none focus:border-[#10a37f] disabled:opacity-70 dark:border-white/[0.08] dark:bg-[#18181b] dark:text-zinc-100"
+                      />
+                    </label>
                   </div>
-                </div>
-                <div className="mt-5 h-[280px]">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={overviewData.netWorthHistory}>
-                      <defs>
-                        <linearGradient id="netWorthGradient" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor={overviewData.netWorth < 0 ? "#f43f5e" : "#10a37f"} stopOpacity={0.28} />
-                          <stop offset="95%" stopColor={overviewData.netWorth < 0 ? "#f43f5e" : "#10a37f"} stopOpacity={0} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid vertical={false} stroke="rgba(127,127,127,.12)" />
-                      <XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 12 }} />
-                      <YAxis axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 11 }} tickFormatter={(value) => `${Math.round(Number(value) / 1000)}k`} />
-                      <Tooltip formatter={(value: number) => formatMoney(Number(value))} />
-                      <Area type="monotone" dataKey="value" name="Чистый капитал" stroke={overviewData.netWorth < 0 ? "#f43f5e" : "#10a37f"} strokeWidth={2.5} fill="url(#netWorthGradient)" />
-                    </AreaChart>
-                  </ResponsiveContainer>
-                </div>
-              </Card>
+                  <div className="mt-3 h-[220px]">
+                    {monthlyBudget !== null || overviewData.averageMonthlyExpense > 0 ? <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={overviewData.pace} margin={{ top: 6, right: 8, bottom: 0, left: -14 }}>
+                        <CartesianGrid vertical={false} stroke="rgba(127,127,127,.12)" />
+                        <XAxis dataKey="dayIndex" axisLine={false} tickLine={false} interval={dashboardPeriod === "year" ? 30 : 4} tickFormatter={(value) => overviewData.pace[Number(value) - 1]?.day ?? ""} tick={{ fill: "#9ca3af", fontSize: 10 }} />
+                        <YAxis axisLine={false} tickLine={false} domain={[0, overviewData.paceYAxisMax]} ticks={overviewData.paceYAxisTicks} tick={{ fill: "#9ca3af", fontSize: 10 }} tickFormatter={(value) => overviewAxisValue(Number(value))} />
+                        <Tooltip content={<FinanceChartTooltip dark={dark} money={overviewMoney} />} />
+                        <Line dataKey="ideal" name="Равномерный темп" type="linear" stroke="#71717a" strokeDasharray="5 4" strokeWidth={2} dot={false} />
+                        <Line
+                          dataKey="actual"
+                          name="Фактические расходы"
+                          type="linear"
+                          stroke={overviewData.paceOverBudget ? "#f43f5e" : "#10a37f"}
+                          strokeWidth={2.5}
+                          dot={(props) => <circle cx={props.cx} cy={props.cy} r={props.payload?.isToday ? 4 : 0} fill={overviewData.paceOverBudget ? "#f43f5e" : "#10a37f"} stroke="#fff" strokeWidth={2} style={{ filter: `drop-shadow(0 0 4px ${overviewData.paceOverBudget ? "#f43f5e" : "#10a37f"})` }} />}
+                          activeDot={{ r: 4 }}
+                        />
+                        {overviewData.paceTodayDayIndex !== null && <ReferenceLine x={overviewData.paceTodayDayIndex} stroke="#0ea5e9" strokeDasharray="4 3" strokeWidth={1.5} label={{ value: "Сегодня", fill: "#0ea5e9", position: "insideTopRight", fontSize: 10 }} />}
+                      </LineChart>
+                    </ResponsiveContainer> : <div className="grid h-full place-items-center text-center text-xs text-zinc-500">Введите месячный лимит или дождитесь появления данных о расходах за предыдущие 6 месяцев.</div>}
+                  </div>
+                  {monthlyBudgetError && <p role="status" className="mt-2 text-[10px] text-rose-500">{monthlyBudgetError}</p>}
+                  <p className="mt-2 text-[10px] text-zinc-500">{monthlyBudget !== null ? "Лимит хранится локально в этом браузере; пунктир показывает его равномерное расходование." : "Без заданного лимита пунктир использует среднемесячные расходы за 6 полных месяцев."}</p>
+                </Card>
+
+                <Card>
+                  <div className="flex items-start justify-between gap-3">
+                    <CardHeader title="Календарь денежных потоков" subtitle={`${overviewData.selectedPeriodLabel} · интенсивность = расходы, точка = доход`} helpText={"Каждый квадрат — день выбранного периода.\nЦвет показывает сумму расходов, точка — наличие дохода."} />
+                    <span className="shrink-0 text-[10px] text-emerald-500">Без трат: {overviewData.noSpendDays} дн.</span>
+                  </div>
+                  {dashboardPeriod !== "year" && <div className="mt-4 grid grid-cols-7 gap-1 text-center text-[9px] text-zinc-500">
+                    {["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((day) => <span key={day}>{day}</span>)}
+                  </div>}
+                  <div className={`mt-2 ${dashboardPeriod === "year" ? "overflow-x-auto" : ""}`}>
+                    {dashboardPeriod === "year" && <div className="mb-1 grid grid-rows-7 gap-1 text-[8px] text-zinc-500" style={{ gridAutoFlow: "column", gridAutoColumns: "12px" }}>
+                      {["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((day) => <span key={day} className="h-3 leading-3">{day}</span>)}
+                    </div>}
+                    <div
+                      className={`grid gap-1 ${dashboardPeriod === "year" ? "grid-rows-7" : "grid-cols-7"}`}
+                      style={dashboardPeriod === "year"
+                        ? { gridAutoFlow: "column", gridAutoColumns: "12px", gridTemplateRows: "repeat(7, 12px)" }
+                        : { gridTemplateRows: `repeat(${overviewData.calendarWeekCount}, 32px)` }}
+                    >
+                      {overviewData.calendarDays.map((day) => {
+                        const intensity = overviewData.maximumDailyExpense > 0
+                          ? day.expense / overviewData.maximumDailyExpense
+                          : 0;
+                        const color = day.expense > 0
+                          ? `rgba(244, 63, 94, ${0.2 + intensity * 0.75})`
+                          : dark ? "rgba(255,255,255,.05)" : "rgba(24,24,27,.06)";
+                        const date = new Date(`${day.key}T00:00:00`).toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+                        const title = `${date} · расходы: ${overviewMoney(day.expense)}${day.income ? " · есть поступления" : ""}`;
+                        return <div
+                          key={day.key}
+                          title={title}
+                          aria-label={title}
+                          className={`relative rounded-sm ${dashboardPeriod === "year" ? "h-3 w-3" : "flex items-center justify-center text-[10px]"} ${day.expense === 0 ? "text-zinc-500" : "text-white"}`}
+                          style={{
+                            backgroundColor: color,
+                            gridColumn: dashboardPeriod === "year" ? day.week + 1 : day.weekday + 1,
+                            gridRow: dashboardPeriod === "year" ? day.weekday + 1 : day.week + 1,
+                          }}
+                        >
+                          {dashboardPeriod !== "year" && day.day}
+                          {day.income && <span className={`absolute ${dashboardPeriod === "year" ? "right-[-1px] top-[-1px] h-1 w-1" : "right-0.5 top-0.5 h-1.5 w-1.5"} rounded-full bg-sky-400`} />}
+                        </div>;
+                      })}
+                    </div>
+                  </div>
+                  <div className="mt-3 flex items-center justify-end gap-1 text-[9px] text-zinc-500"><span>Меньше</span>{[0.15, 0.35, 0.6, 0.9].map((opacity) => <span key={opacity} className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: `rgba(244, 63, 94, ${opacity})` }} />)}<span>Больше</span><span className="ml-2 h-1.5 w-1.5 rounded-full bg-sky-400" />Доход</div>
+                </Card>
+              </div>
             </section>
           )}
 
@@ -1859,7 +2478,7 @@ function App() {
               <div className="grid gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(300px,.75fr)]">
                 <Card>
                   <div className="flex items-start justify-between">
-                    <CardHeader title="Движение средств" subtitle="Доходы и расходы за последние 6 месяцев" />
+                    <CardHeader title="Движение средств" subtitle="Доходы и расходы за последние 6 месяцев" helpText={"Сравнение доходов и расходов\nпо каждому из последних 6 месяцев."} />
                     <button className="flex h-9 items-center gap-2 rounded-lg border border-[#eaecf0] px-3 text-xs text-zinc-500 dark:border-white/[0.08]">Последние 6 месяцев <ChevronDown size={13} /></button>
                   </div>
                   <div className="mt-7 flex h-52 items-end gap-3 sm:gap-5">
@@ -1916,7 +2535,7 @@ function App() {
                         {transaction.kind === "income" ? <ArrowDownLeft size={18} /> : transaction.kind === "transfer" ? <ArrowLeftRight size={18} /> : <ArrowUpRight size={18} />}
                       </div>
                       <div className="min-w-0 flex-1"><div className={`truncate text-sm font-medium ${isUncategorizedTransaction(transaction) ? "text-zinc-500 dark:text-zinc-400" : ""}`}>{transaction.title}</div><div className="mt-0.5 text-xs text-zinc-400">{transaction.category || "Без категории"} · {new Date(transaction.date).toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}</div></div>
-                      <div className={`text-sm font-semibold ${isUncategorizedTransaction(transaction) ? "text-zinc-400" : transaction.kind === "income" ? "text-[#10a37f]" : transaction.kind === "transfer" ? "text-zinc-500" : ""}`}>{transaction.kind === "income" ? "+" : transaction.kind === "expense" || transaction.kind === "transfer" && transaction.amount < 0 ? "−" : transaction.kind === "transfer" ? "+" : ""}{formatMoney(Math.abs(transaction.amount))}</div>
+                      <div className={`text-sm font-semibold ${isUncategorizedTransaction(transaction) ? "text-zinc-400" : transaction.kind === "income" ? "text-[#10a37f]" : transaction.kind === "transfer" ? "text-zinc-500" : ""}`}>{visibleMoneySign(transaction.kind === "income" ? "+" : transaction.kind === "expense" || transaction.kind === "transfer" && transaction.amount < 0 ? "−" : transaction.kind === "transfer" ? "+" : "")}{formatMoney(Math.abs(transaction.amount))}</div>
                     </button>
                   ))}
                   {transactions.length === 0 && <div className="py-10 text-center text-sm text-zinc-400">Операций пока нет</div>}
@@ -1988,7 +2607,7 @@ function App() {
                   <label className="flex h-9 items-center gap-2 rounded-lg border border-zinc-200 px-3 dark:border-white/[0.08]"><Search size={14} className="text-zinc-400" /><input value={transactionSearch} onChange={(event) => setTransactionSearch(event.target.value)} placeholder="Поиск по операции, сумме..." className="min-w-0 flex-1 bg-transparent text-xs outline-none" /></label>
                   <select value={kindFilter} onChange={(event) => setKindFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все типы</option><option value="income">Доход</option><option value="expense">Расход</option><option value="transfer">Перевод</option></select>
                   <select value={accountFilter} onChange={(event) => setAccountFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все счета</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select>
-                  <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все категории</option>{sortedCategories.map((category) => <option key={category.id} value={category.name}>{category.parent_id ? "— " : ""}{category.name}</option>)}</select>
+                  <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все категории</option><option value="__other__">Другие категории</option>{sortedCategories.map((category) => <option key={category.id} value={category.name}>{category.parent_id ? "— " : ""}{category.name}</option>)}</select>
                 </div>
               </Card>
               {selectedTransactions.length > 0 && (
@@ -2008,7 +2627,7 @@ function App() {
                   <div key={date} className="mb-4 last:mb-0">
                     <div className="mb-1 flex items-center justify-between rounded-lg bg-zinc-100 px-3 py-2 text-xs dark:bg-white/[0.04]">
                       <span className="font-medium">{date}</span>
-                      <span className="font-semibold text-rose-500">−{formatMoney(dayTransactions.filter((item) => item.kind === "expense").reduce((sum, item) => sum + Math.abs(item.amount), 0))}</span>
+                      <span className="font-semibold text-rose-500">{visibleMoneySign("−")}{formatMoney(dayTransactions.filter((item) => item.kind === "expense").reduce((sum, item) => sum + Math.abs(item.amount), 0))}</span>
                     </div>
                     <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                       {dayTransactions.map((transaction) => (
@@ -2016,7 +2635,7 @@ function App() {
                           <input type="checkbox" checked={selectedTransactions.includes(transaction.id)} onChange={(event) => setSelectedTransactions((current) => event.target.checked ? [...current, transaction.id] : current.filter((id) => id !== transaction.id))} className="accent-violet-600" />
                           <button onClick={() => openTransactionEditor(transaction)} className={`grid h-10 w-10 place-items-center rounded-xl ${transaction.kind === "income" ? "bg-emerald-500/10 text-emerald-500" : transaction.kind === "transfer" ? "bg-zinc-500/10 text-zinc-500" : "bg-rose-500/10 text-rose-500"}`}>{transaction.kind === "income" ? <ArrowDownLeft size={18} /> : transaction.kind === "transfer" ? <ArrowLeftRight size={18} /> : <ArrowUpRight size={18} />}</button>
                           <button onClick={() => openTransactionEditor(transaction)} className="min-w-0 flex-1 text-left"><div className="truncate text-sm font-medium">{transaction.title}</div><div className="truncate text-xs text-zinc-500">{transaction.category || "Категория не назначена"} · {transaction.account_id == null ? "Счёт не указан" : accountNameById.get(transaction.account_id)}{transaction.comment ? ` · ${transaction.comment}` : ""}</div></button>
-                          <div className={`text-sm font-semibold ${transaction.kind === "income" ? "text-emerald-500" : transaction.kind === "transfer" ? "text-zinc-500" : "text-zinc-950 dark:text-zinc-100"}`}>{transaction.kind === "income" ? "+" : transaction.kind === "expense" ? "−" : "↔"}{formatMoney(Math.abs(transaction.amount))}</div>
+                          <div className={`text-sm font-semibold ${transaction.kind === "income" ? "text-emerald-500" : transaction.kind === "transfer" ? "text-zinc-500" : "text-zinc-950 dark:text-zinc-100"}`}>{visibleMoneySign(transaction.kind === "income" ? "+" : transaction.kind === "expense" ? "−" : "↔")}{formatMoney(Math.abs(transaction.amount))}</div>
                           <button onClick={() => deleteTransaction(transaction)} className="text-zinc-400 hover:text-rose-500" aria-label="Удалить"><Trash2 size={15} /></button>
                         </div>
                       ))}
@@ -2030,10 +2649,18 @@ function App() {
                       {(currentOperationPage - 1) * operationPageSize + 1}–{Math.min(currentOperationPage * operationPageSize, filteredTransactions.length)} из {filteredTransactions.length}
                     </span>
                     <div className="flex items-center gap-1">
+                      {operationPageWindowStart > 1 && <>
+                        <button onClick={() => setOperationPage(1)} disabled={currentOperationPage === 1} aria-label="Первая страница" className="h-8 rounded-lg border border-zinc-200 px-2 text-xs disabled:opacity-40 dark:border-white/[0.08]">1</button>
+                        {operationPageWindowStart > 2 && <span className="px-1 text-xs text-zinc-500">…</span>}
+                      </>}
                       <button onClick={() => setOperationPage((page) => Math.max(1, page - 1))} disabled={currentOperationPage === 1} className="h-8 rounded-lg border border-zinc-200 px-3 text-xs disabled:opacity-40 dark:border-white/[0.08]">Назад</button>
                       {operationPageNumbers.map((page) => (
                         <button key={page} onClick={() => setOperationPage(page)} aria-current={page === currentOperationPage ? "page" : undefined} className={`h-8 min-w-8 rounded-lg px-2 text-xs ${page === currentOperationPage ? "bg-violet-600 text-white" : "border border-zinc-200 dark:border-white/[0.08]"}`}>{page}</button>
                       ))}
+                      {operationPageWindowEnd < operationPageCount && <>
+                        {operationPageWindowEnd < operationPageCount - 1 && <span className="px-1 text-xs text-zinc-500">…</span>}
+                        <button onClick={() => setOperationPage(operationPageCount)} disabled={currentOperationPage === operationPageCount} aria-label="Последняя страница" className="h-8 min-w-8 rounded-lg border border-zinc-200 px-2 text-xs disabled:opacity-40 dark:border-white/[0.08]">{operationPageCount}</button>
+                      </>}
                       <button onClick={() => setOperationPage((page) => Math.min(operationPageCount, page + 1))} disabled={currentOperationPage === operationPageCount} className="h-8 rounded-lg border border-zinc-200 px-3 text-xs disabled:opacity-40 dark:border-white/[0.08]">Далее</button>
                     </div>
                   </div>
@@ -2048,7 +2675,7 @@ function App() {
               <div className="mt-5 space-y-3">
                 {assets.map((asset) => {
                   const profit = (asset.current_price - asset.avg_price) * asset.quantity;
-                  return <div key={asset.id} className="flex items-center gap-3"><div className="grid h-9 w-9 place-items-center rounded-lg text-[11px] font-bold" style={{ color: asset.color, backgroundColor: `${asset.color}18` }}>{asset.symbol.slice(0, 3)}</div><div className="min-w-0 flex-1"><div className="text-sm font-medium">{asset.symbol}</div><div className="text-xs text-zinc-500">{asset.quantity} шт.</div></div><div className="text-right"><div className="text-sm font-medium">{formatMoney(asset.quantity * asset.current_price)}</div><div className={`text-xs ${profit >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{profit >= 0 ? "+" : ""}{formatMoney(profit)}</div></div></div>;
+                  return <div key={asset.id} className="flex items-center gap-3"><div className="grid h-9 w-9 place-items-center rounded-lg text-[11px] font-bold" style={{ color: asset.color, backgroundColor: `${asset.color}18` }}>{asset.symbol.slice(0, 3)}</div><div className="min-w-0 flex-1"><div className="text-sm font-medium">{asset.symbol}</div><div className="text-xs text-zinc-500">{asset.quantity} шт.</div></div><div className="text-right"><div className="text-sm font-medium">{formatMoney(asset.quantity * asset.current_price)}</div><div className={`text-xs ${profit >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{visibleMoneySign(profit >= 0 ? "+" : "")}{formatMoney(profit)}</div></div></div>;
                 })}
                 {assets.length === 0 && <div className="py-10 text-center text-sm text-zinc-500">Активов пока нет</div>}
               </div>
@@ -2297,7 +2924,10 @@ function App() {
               <div className="mt-4 grid grid-cols-2 gap-3"><div className="rounded-xl bg-emerald-500/[0.07] p-3"><p className="text-xs text-zinc-500">Приход за текущий месяц</p><p className="mt-1 font-semibold text-emerald-500">{formatMoney(selectedAccountMonthTransactions.filter((t) => t.kind === "income").reduce((sum, t) => sum + Math.abs(t.amount), 0), selectedAccount.currency)}</p></div><div className="rounded-xl bg-rose-500/[0.07] p-3"><p className="text-xs text-zinc-500">Расход за текущий месяц</p><p className="mt-1 font-semibold text-rose-500">{formatMoney(selectedAccountMonthTransactions.filter((t) => t.kind === "expense").reduce((sum, t) => sum + Math.abs(t.amount), 0), selectedAccount.currency)}</p></div></div>
             </div>
             <section className="mt-6 rounded-2xl border border-zinc-200 p-4 dark:border-white/[0.08]">
-              <h3 className="text-sm font-semibold">Баланс за последние 30 дней</h3>
+              <div className="mb-1 flex items-center gap-1.5">
+                <h3 className="text-sm font-semibold">Баланс за последние 30 дней</h3>
+                <HelpTooltip label="Баланс за последние 30 дней" text={"Изменение остатка выбранного счёта\nза последние 30 дней."} />
+              </div>
               <BalanceChart data={accountBalanceChart} color={selectedAccount.color} currency={selectedAccount.currency} dark={dark} />
             </section>
             <section className="mt-6">
@@ -2458,22 +3088,134 @@ function NavItem({ icon, label, active = false, onClick }: { icon: React.ReactNo
   return <button onClick={onClick} className={`flex h-11 w-full items-center gap-3 rounded-xl px-3 text-sm transition ${active ? "bg-[#10a37f]/[0.10] font-semibold text-[#10a37f]" : "text-[#747982] hover:bg-[#f5f6f7] hover:text-[#202226] dark:hover:bg-white/[0.05] dark:hover:text-zinc-100"}`}>{icon}<span>{label}</span></button>;
 }
 
-function Card({ children }: { children: React.ReactNode }) {
-  return <div className="rounded-[18px] border border-[#eaecf0] bg-white p-5 shadow-[0_1px_2px_rgba(16,24,40,.02)] dark:border-white/[0.07] dark:bg-[#111114]">{children}</div>;
+function Card({ children, className = "" }: { children: React.ReactNode; className?: string }) {
+  return <div className={`rounded-[18px] border border-[#eaecf0] bg-white p-5 shadow-[0_1px_2px_rgba(16,24,40,.02)] dark:border-white/[0.07] dark:bg-[#111114] ${className}`}>{children}</div>;
 }
 
-function CardHeader({ title, subtitle }: { title: string; subtitle: string }) {
-  return <div><h2 className="text-sm font-semibold">{title}</h2><p className="mt-1 text-xs text-zinc-500">{subtitle}</p></div>;
+function DashboardPeriodSelect({
+  value,
+  onChange,
+  options,
+}: {
+  value: string;
+  onChange: (value: "month" | "previous_month" | "year") => void;
+  options: { value: "month" | "previous_month" | "year"; label: string }[];
+}) {
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const selectedOption = options.find((option) => option.value === value);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (event.target instanceof Node && !containerRef.current?.contains(event.target)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [open]);
+
+  return (
+    <div className="relative" ref={containerRef}>
+      <button
+        type="button"
+        aria-label="Период финансового обзора"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+        className="flex h-9 max-w-[210px] items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-xs capitalize text-zinc-800 shadow-sm transition hover:border-zinc-300 dark:border-white/[0.08] dark:bg-[#111114] dark:text-zinc-100 dark:hover:border-white/[0.16]"
+      >
+        <span className="truncate">{selectedOption?.label}</span>
+        <ChevronDown size={14} className={`shrink-0 text-zinc-500 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open && (
+        <div role="listbox" aria-label="Период финансового обзора" className="absolute right-0 top-full z-40 mt-1 min-w-full w-max overflow-hidden rounded-xl border border-zinc-200 bg-white p-1 shadow-xl dark:border-white/[0.09] dark:bg-[#18181b]">
+          {options.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="option"
+              aria-selected={value === option.value}
+              onClick={() => {
+                onChange(option.value);
+                setOpen(false);
+              }}
+              className={`block w-full rounded-lg px-3 py-2 text-left text-xs transition ${
+                value === option.value
+                  ? "bg-[#10a37f]/10 font-medium text-[#10a37f]"
+                  : "text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/[0.06]"
+              }`}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
-function MetricCard({ label, value, detail, detailTone, tone, featuredTone = "positive", icon, positive = false, featured = false }: { label: string; value: string; detail?: string; detailTone?: "positive" | "negative"; tone?: "positive" | "negative"; featuredTone?: "positive" | "negative"; icon: React.ReactNode; positive?: boolean; featured?: boolean }) {
+function HelpTooltip({ label, text }: { label: string; text: string }) {
+  return (
+    <span className="group relative inline-flex shrink-0">
+      <button
+        type="button"
+        aria-label={`Справка: ${label}`}
+        className="rounded-full text-zinc-400 outline-none transition hover:text-[#10a37f] focus-visible:ring-2 focus-visible:ring-[#10a37f]/50"
+      >
+        <CircleHelp size={14} />
+      </button>
+      <span role="tooltip" className="pointer-events-none absolute left-0 top-full z-50 hidden w-64 max-w-[calc(100vw-2rem)] whitespace-pre-line rounded-xl border border-zinc-200 bg-white px-3 py-2.5 text-xs font-normal leading-5 text-zinc-600 shadow-xl group-hover:block group-focus-within:block dark:border-white/[0.1] dark:bg-[#202024] dark:text-zinc-300">
+        {text}
+      </span>
+    </span>
+  );
+}
+
+function CardHeader({ title, subtitle, helpText }: { title: string; subtitle: string; helpText?: string }) {
+  return <div className="min-w-0"><div className="flex items-center gap-1.5"><h2 className="text-sm font-semibold">{title}</h2>{helpText && <HelpTooltip label={title} text={helpText} />}</div><p className="mt-1 text-xs text-zinc-500">{subtitle}</p></div>;
+}
+
+function MetricCard({ label, helpText, value, detail, detailTone, tone, featuredTone = "positive", icon, positive = false, featured = false }: { label: string; helpText?: string; value: string; detail?: string; detailTone?: "positive" | "negative"; tone?: "positive" | "negative"; featuredTone?: "positive" | "negative"; icon: React.ReactNode; positive?: boolean; featured?: boolean }) {
+  const iconTone = tone ?? (positive ? "positive" : "negative");
   const toneClass = (valueTone?: "positive" | "negative") => valueTone === "positive"
     ? "text-emerald-500"
     : valueTone === "negative" ? "text-rose-500" : "";
   const featuredColor = featuredTone === "negative"
     ? "border-rose-500 bg-rose-500"
     : "border-[#10a37f] bg-[#10a37f]";
-  return <div className={`rounded-[18px] border p-4 shadow-[0_1px_2px_rgba(16,24,40,.02)] ${featured ? `${featuredColor} text-white` : "border-[#eaecf0] bg-white dark:border-white/[0.07] dark:bg-[#111114]"}`}><div className="flex items-center justify-between"><span className={`text-xs ${featured ? "text-white/75" : "text-zinc-500"}`}>{label}</span><div className={`grid h-8 w-8 place-items-center rounded-lg ${featured ? "bg-white/15 text-white" : positive ? "bg-[#10a37f]/10 text-[#10a37f]" : "bg-rose-500/10 text-rose-500 dark:bg-white/[0.05]"}`}>{icon}</div></div><div className={`mt-3 text-[22px] font-semibold tracking-tight ${featured ? "" : toneClass(tone)}`}>{value}</div>{detail && <div className={`mt-1 text-[11px] ${featured ? "text-white/75" : toneClass(detailTone) || "text-zinc-500"}`}>{detail}</div>}</div>;
+  return <div className={`rounded-[18px] border p-4 shadow-[0_1px_2px_rgba(16,24,40,.02)] ${featured ? `${featuredColor} text-white` : "border-[#eaecf0] bg-white dark:border-white/[0.07] dark:bg-[#111114]"}`}><div className="flex items-center justify-between gap-2"><div className="flex min-w-0 items-center gap-1.5"><span className={`text-xs ${featured ? "text-white/75" : "text-zinc-500"}`}>{label}</span>{helpText && <HelpTooltip label={label} text={helpText} />}</div><div className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${featured ? "bg-white/15 text-white" : iconTone === "positive" ? "bg-[#10a37f]/10 text-[#10a37f]" : "bg-rose-500/10 text-rose-500 dark:bg-white/[0.05]"}`}>{icon}</div></div><div className={`mt-3 text-[22px] font-semibold tracking-tight ${featured ? "" : toneClass(tone)}`}>{value}</div>{detail && <div className={`mt-1 whitespace-pre-line text-[11px] ${featured ? "text-white/75" : toneClass(detailTone) || "text-zinc-500"}`}>{detail}</div>}</div>;
+}
+
+function FinanceChartTooltip({
+  active,
+  payload,
+  label,
+  dark,
+  money,
+}: {
+  active?: boolean;
+  payload?: { name?: string; value?: number | string; color?: string }[];
+  label?: string | number;
+  dark: boolean;
+  money: (value: number) => string;
+}) {
+  if (!active || !payload?.length) return null;
+  return <div className={`min-w-36 rounded-lg border px-3 py-2 shadow-xl ${dark ? "border-white/10 bg-[#18181b] text-zinc-100" : "border-zinc-200 bg-white text-zinc-900"}`}>
+    <p className="mb-1.5 text-xs text-zinc-500">{label}</p>
+    <div className="space-y-1">
+      {payload.filter((item) => item.value !== undefined).map((item, index) => <div key={`${item.name || "value"}-${index}`} className="flex items-center justify-between gap-4 text-xs">
+        <span className="flex items-center gap-1.5 text-zinc-500"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: item.color }} />{item.name}</span>
+        <span className="font-medium">{money(Number(item.value))}</span>
+      </div>)}
+    </div>
+  </div>;
 }
 
 export default App;

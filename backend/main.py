@@ -3,7 +3,10 @@ from io import BytesIO
 import math
 import re
 from typing import Literal
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 from uuid import uuid4
+import xml.etree.ElementTree as ElementTree
 from sqlalchemy import func, text
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
@@ -16,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from database import Base, engine, get_db
 from models import Account, BankStatementImport, BrokerCredential, Category, PortfolioAsset, Transaction
-from broker_api import load_tinvest_portfolio
+from broker_api import load_tinvest_operations, load_tinvest_portfolio
 from secret_storage import SecretStorageError, decrypt_secret, encrypt_secret
 
 
@@ -524,6 +527,42 @@ def summary(db: Session = Depends(get_db)):
     }
 
 
+@app.get("/api/exchange-rate/usd")
+def usd_exchange_rate():
+    try:
+        request = Request(
+            "https://www.cbr.ru/scripts/XML_daily.asp",
+            headers={"User-Agent": "SablinFinance/1.0"},
+        )
+        with urlopen(request, timeout=10) as response:
+            document = ElementTree.fromstring(response.read())
+    except (URLError, TimeoutError, OSError, ElementTree.ParseError) as error:
+        raise HTTPException(status_code=502, detail="Не удалось загрузить курс USD с сайта ЦБ РФ") from error
+
+    usd = next(
+        (item for item in document.findall("Valute") if item.findtext("CharCode") == "USD"),
+        None,
+    )
+    if usd is None:
+        raise HTTPException(status_code=502, detail="В ответе ЦБ РФ нет курса USD")
+    nominal_text = usd.findtext("Nominal")
+    value_text = usd.findtext("Value")
+    if not nominal_text or not value_text:
+        raise HTTPException(status_code=502, detail="ЦБ РФ вернул неполные данные о курсе USD")
+    try:
+        nominal = float(nominal_text)
+        value = float(value_text.replace(",", "."))
+        if nominal <= 0 or value <= 0:
+            raise ValueError("Invalid USD rate")
+    except ValueError as error:
+        raise HTTPException(status_code=502, detail="ЦБ РФ вернул некорректный курс USD") from error
+    return {
+        "currency": "USD",
+        "rate_rub": value / nominal,
+        "date": document.attrib.get("Date"),
+    }
+
+
 @app.get("/api/transactions")
 def transactions(db: Session = Depends(get_db)):
     return db.query(Transaction).order_by(Transaction.date.desc()).all()
@@ -566,8 +605,15 @@ def delete_category(category_id: int, db: Session = Depends(get_db)):
 @app.post("/api/transactions", status_code=201)
 def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)):
     data = payload.model_dump()
+    account = None
+    if data["account_id"] is not None:
+        account = db.query(Account).filter(Account.id == data["account_id"]).first()
+        if account is None:
+            raise HTTPException(status_code=404, detail="Account not found")
     transaction = Transaction(**data)
     db.add(transaction)
+    if account is not None:
+        account.balance += transaction.amount
     db.commit()
     db.refresh(transaction)
     return transaction
@@ -582,8 +628,22 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate, db: Sess
         raise HTTPException(status_code=400, detail="Перевод нельзя редактировать по одной записи")
     update_data = payload.model_dump(exclude_unset=True)
     apply_category_to_imports = update_data.pop("apply_category_to_imports", False)
+    new_account_id = update_data.get("account_id", transaction.account_id)
+    if new_account_id is not None and db.query(Account).filter(Account.id == new_account_id).first() is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    old_account_id = transaction.account_id
+    old_amount = transaction.amount
     for key, value in update_data.items():
         setattr(transaction, key, value)
+
+    if old_account_id != transaction.account_id or old_amount != transaction.amount:
+        if old_account_id is not None:
+            old_account = db.query(Account).filter(Account.id == old_account_id).first()
+            if old_account is not None:
+                old_account.balance -= old_amount
+        if transaction.account_id is not None:
+            new_account = db.query(Account).filter(Account.id == transaction.account_id).first()
+            new_account.balance += transaction.amount
 
     if apply_category_to_imports and payload.category and transaction.bank_import_id is not None:
         db.query(Transaction).filter(
@@ -603,10 +663,21 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate, db: Sess
 @app.post("/api/transactions/bulk")
 def bulk_update_transactions(payload: TransactionBulkUpdate, db: Session = Depends(get_db)):
     transactions = db.query(Transaction).filter(Transaction.id.in_(payload.ids)).all()
+    if payload.account_id is not None:
+        new_account = db.query(Account).filter(Account.id == payload.account_id).first()
+        if new_account is None:
+            raise HTTPException(status_code=404, detail="Account not found")
+        if any(transaction.transfer_group_id is not None for transaction in transactions):
+            raise HTTPException(status_code=400, detail="Нельзя изменить счёт перевода массовым действием")
     for transaction in transactions:
         if payload.category is not None:
             transaction.category = payload.category
-        if payload.account_id is not None:
+        if payload.account_id is not None and transaction.account_id != payload.account_id:
+            if transaction.account_id is not None:
+                old_account = db.query(Account).filter(Account.id == transaction.account_id).first()
+                if old_account is not None:
+                    old_account.balance -= transaction.amount
+            new_account.balance += transaction.amount
             transaction.account_id = payload.account_id
         if payload.checked is not None:
             transaction.checked = payload.checked
@@ -616,9 +687,26 @@ def bulk_update_transactions(payload: TransactionBulkUpdate, db: Session = Depen
 
 @app.post("/api/transactions/bulk-delete")
 def bulk_delete_transactions(payload: TransactionBulkUpdate, db: Session = Depends(get_db)):
-    deleted = db.query(Transaction).filter(Transaction.id.in_(payload.ids)).delete(synchronize_session=False)
+    transactions = db.query(Transaction).filter(Transaction.id.in_(payload.ids)).all()
+    deleted_ids = set()
+    for transaction in transactions:
+        if transaction.id in deleted_ids:
+            continue
+        if transaction.transfer_group_id is None:
+            related_transactions = [transaction]
+        else:
+            related_transactions = db.query(Transaction).filter(
+                Transaction.transfer_group_id == transaction.transfer_group_id
+            ).all()
+        for related in related_transactions:
+            if related.account_id is not None:
+                account = db.query(Account).filter(Account.id == related.account_id).first()
+                if account is not None:
+                    account.balance -= related.amount
+            deleted_ids.add(related.id)
+            db.delete(related)
     db.commit()
-    return {"deleted": deleted}
+    return {"deleted": len(deleted_ids)}
 
 
 @app.delete("/api/transactions/{transaction_id}", status_code=204)
@@ -627,6 +715,10 @@ def delete_transaction(transaction_id: int, db: Session = Depends(get_db)):
     if not transaction:
         raise HTTPException(status_code=404, detail="Transaction not found")
     if transaction.transfer_group_id is None:
+        if transaction.account_id is not None:
+            account = db.query(Account).filter(Account.id == transaction.account_id).first()
+            if account is not None:
+                account.balance -= transaction.amount
         db.delete(transaction)
     else:
         transfer_transactions = db.query(Transaction).filter(
@@ -737,6 +829,18 @@ def broker_portfolio(db: Session = Depends(get_db)):
         **portfolio,
         "fetched_at": datetime.utcnow(),
     }
+
+
+@app.get("/api/broker/operations")
+def broker_operations(db: Session = Depends(get_db)):
+    credential = db.query(BrokerCredential).filter(BrokerCredential.id == 1).first()
+    if credential is None:
+        raise HTTPException(status_code=409, detail="Сначала сохраните токен T-Invest в настройках")
+    try:
+        token = decrypt_secret(credential.encrypted_token)
+    except SecretStorageError:
+        raise HTTPException(status_code=500, detail="Не удалось расшифровать токен Windows DPAPI для этого пользователя") from None
+    return load_tinvest_operations(token)
 
 
 @app.patch("/api/accounts/{account_id}")
