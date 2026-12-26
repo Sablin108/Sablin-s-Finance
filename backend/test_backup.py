@@ -159,6 +159,37 @@ class FinanceBackupTests(unittest.TestCase):
         self.assertEqual(self.db.query(Account).one().name, "Keep")
         self.assertEqual(self.db.query(Transaction).one().account_id, account.id)
 
+    def test_import_infers_category_types_for_older_backups(self):
+        parent = Category(name="Доходы", parent_id=None, color="#10a37f")
+        self.db.add(parent)
+        self.db.flush()
+        child = Category(name="Зарплата", parent_id=parent.id, color=parent.color)
+        self.db.add(child)
+        self.db.add(Transaction(
+            title="Зарплата",
+            category=child.name,
+            amount=1000,
+            kind="income",
+            date=datetime(2026, 1, 2),
+            comment="",
+            tags="",
+            checked=False,
+        ))
+        self.db.commit()
+        payload = json.loads(main.export_backup(self.db).body)
+        for category in payload["data"]["categories"]:
+            category.pop("kind")
+
+        asyncio.run(main.import_backup(
+            UploadFile(filename="old-backup.json", file=BytesIO(json.dumps(payload).encode())),
+            True,
+            self.db,
+        ))
+
+        restored_categories = {category.name: category for category in self.db.query(Category).all()}
+        self.assertEqual(restored_categories["Зарплата"].kind, "income")
+        self.assertEqual(restored_categories["Доходы"].kind, "income")
+
 
 if __name__ == "__main__":
     unittest.main()

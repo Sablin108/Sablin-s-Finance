@@ -29,6 +29,7 @@ class Category(Base):
     name: Mapped[str] = mapped_column(String, nullable=False)
     parent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     color: Mapped[str] = mapped_column(String, nullable=False, default="#7c3aed")
+    kind: Mapped[str] = mapped_column(String, nullable=False, default="both", server_default="both")
 
 
 class BankStatementImport(Base):
@@ -43,6 +44,8 @@ class BankStatementImport(Base):
     skipped: Mapped[int] = mapped_column(Integer, nullable=False)
     previous_balance: Mapped[float | None] = mapped_column(Float, nullable=True)
     resulting_balance: Mapped[float | None] = mapped_column(Float, nullable=True)
+    period_start: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    period_end: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class PortfolioAsset(Base):
@@ -74,6 +77,9 @@ class Account(Base):
     archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     notes: Mapped[str] = mapped_column(String, nullable=False, default="")
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    interest_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    interest_basis: Mapped[str] = mapped_column(String, nullable=False, default="daily")
+    credit_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class BrokerCredential(Base):

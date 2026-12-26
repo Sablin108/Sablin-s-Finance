@@ -32,12 +32,9 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
   ComposedChart,
   Line,
   LineChart,
-  Pie,
-  PieChart,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -98,6 +95,7 @@ type Category = {
   name: string;
   parent_id: number | null;
   color: string;
+  kind: "income" | "expense" | "both";
 };
 
 type StatementImport = {
@@ -107,6 +105,8 @@ type StatementImport = {
   parsed: number;
   created: number;
   skipped: number;
+  period_start: string | null;
+  period_end: string | null;
 };
 
 type Asset = {
@@ -134,6 +134,9 @@ type Account = {
   archived: boolean;
   notes: string;
   sort_order: number;
+  interest_rate: number | null;
+  interest_basis: "daily" | "minimum";
+  credit_amount: number | null;
 };
 
 type BrokerPortfolio = {
@@ -195,7 +198,7 @@ let financialAmountsHidden = false;
 
 const formatMoney = (value: number, currency = "RUB") =>
   financialAmountsHidden
-    ? `*** ${currency === "RUB" ? "₽" : currency === "USD" ? "$" : currency}`
+    ? `•••• ${currency === "RUB" ? "₽" : currency === "USD" ? "$" : currency}`
     : new Intl.NumberFormat("ru-RU", {
       style: "currency",
       currency,
@@ -264,23 +267,64 @@ const dateKey = (date: Date) => {
   return `${year}-${month}-${day}`;
 };
 
+const spendingHeatmapColor = (value: number, maximum: number) => {
+  const ratio = maximum > 0 ? Math.max(0, Math.min(1, value / maximum)) : 0;
+  const from = ratio <= 0.5 ? [16, 163, 127] : [234, 179, 8];
+  const to = ratio <= 0.5 ? [234, 179, 8] : [244, 63, 94];
+  const progress = ratio <= 0.5 ? ratio * 2 : (ratio - 0.5) * 2;
+  const channels = from.map((channel, index) => Math.round(channel + (to[index] - channel) * progress));
+  return `rgb(${channels[0]}, ${channels[1]}, ${channels[2]})`;
+};
+
 const isUncategorizedTransaction = (transaction: Transaction) =>
   !transaction.category || transaction.category === "Без категории";
 
 const accountGroup = (account: Account) => {
   const type = account.account_type.toLowerCase();
-  if (type.includes("кредит")) return "Кредитные карты";
-  if (type.includes("кредит") || type.includes("ипотек")) return "Кредиты и ипотека";
-  if (type.includes("вклад") || type.includes("накоп")) return "Накопительные и вклады";
-  if (type.includes("брокер") || type.includes("иис")) return "Брокерские и ИИС";
-  if (type.includes("карта") || type.includes("счёт") || type.includes("счет")) return "Дебетовые и текущие";
-  return "Прочие счета";
+  if (type.includes("кредит") || type.includes("займ") || type.includes("ипотек")) return "Кредиты и долги";
+  if (type.includes("вклад") || type.includes("накоп")) return "Накопления и вклады";
+  return "Дебетовые и наличные";
 };
+
+const isInterestBearingAccount = (accountType: string) =>
+  /накоп|вклад|кредит/i.test(accountType);
+
+const isCreditAccount = (accountType: string) =>
+  /кредит/i.test(accountType);
+
+const isSavingsAccount = (accountType: string) =>
+  /накоп|вклад/i.test(accountType);
+
+const isLiquidAccountType = (accountType: string) =>
+  /карта|накоп|налич/i.test(accountType);
+
+const getCreditRepayment = (account: Account) => {
+  if (!account.credit_amount || account.credit_amount <= 0) return null;
+  const amount = Math.max(0, account.credit_amount - Math.abs(account.balance));
+  return {
+    amount,
+    percentage: Math.min(100, amount / account.credit_amount * 100),
+  };
+};
+
+const creditRepaymentLabel = (account: Account) => {
+  const repayment = getCreditRepayment(account);
+  return repayment
+    ? `${Math.round(repayment.percentage)}% погашено · ${formatMoney(repayment.amount, account.currency)}`
+    : null;
+};
+
+const formatShortDate = (value: string) =>
+  new Date(value).toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
 
 function App() {
   const [dark, setDark] = useState(true);
   const [privacyMode, setPrivacyMode] = useState(false);
   const [dashboardPeriod, setDashboardPeriod] = useState<"month" | "previous_month" | "year">("month");
+  const [calendarSelection, setCalendarSelection] = useState(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  });
   const [displayCurrency, setDisplayCurrency] = useState<"RUB" | "USD">("RUB");
   const [usdRate, setUsdRate] = useState<number | null>(null);
   const [usdRateDate, setUsdRateDate] = useState<string | null>(null);
@@ -302,6 +346,14 @@ function App() {
   const [accountSaveError, setAccountSaveError] = useState("");
   const [accountSaving, setAccountSaving] = useState(false);
   const [accountColor, setAccountColor] = useState("#8b5cf6");
+  const [accountType, setAccountType] = useState("Карта");
+  const [accountLiquid, setAccountLiquid] = useState(true);
+  const [accountAdjustmentPrompt, setAccountAdjustmentPrompt] = useState<{ difference: number; currency: string } | null>(null);
+  const [accountDisplayMode, setAccountDisplayMode] = useState<"grid" | "grouped">("grid");
+  const [collapsedAccountGroups, setCollapsedAccountGroups] = useState<string[]>([]);
+  const [accountDeleteTarget, setAccountDeleteTarget] = useState<Account | null>(null);
+  const [accountDeleteError, setAccountDeleteError] = useState("");
+  const [accountDeleting, setAccountDeleting] = useState(false);
   const [transferModalOpen, setTransferModalOpen] = useState(false);
   const [reconcileModalOpen, setReconcileModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
@@ -316,6 +368,8 @@ function App() {
   const [transactionKind, setTransactionKind] = useState<Transaction["kind"]>("expense");
   const [transactionSaving, setTransactionSaving] = useState(false);
   const [transactionAmountInput, setTransactionAmountInput] = useState("");
+  const [transactionCategoryInput, setTransactionCategoryInput] = useState("");
+  const [transactionTagsInput, setTransactionTagsInput] = useState("");
   const [transferDebtType, setTransferDebtType] = useState<TransferPayload["debt_type"]>("none");
   const [pendingCategoryAssignment, setPendingCategoryAssignment] = useState<{ payload: TransactionSavePayload; title: string; category: string } | null>(null);
   const [transactionSearch, setTransactionSearch] = useState("");
@@ -326,11 +380,23 @@ function App() {
   const [accountFilter, setAccountFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [selectedTransactions, setSelectedTransactions] = useState<number[]>([]);
+  const [bulkCategoryModalOpen, setBulkCategoryModalOpen] = useState(false);
+  const [bulkCategoryInput, setBulkCategoryInput] = useState("");
+  const [bulkActionError, setBulkActionError] = useState("");
+  const [bulkActionSaving, setBulkActionSaving] = useState(false);
+  const [bulkDeleteModalOpen, setBulkDeleteModalOpen] = useState(false);
+  const [transactionDeleteTarget, setTransactionDeleteTarget] = useState<Transaction | null>(null);
+  const [transactionDeleteError, setTransactionDeleteError] = useState("");
+  const [transactionDeleteSaving, setTransactionDeleteSaving] = useState(false);
   const [operationPage, setOperationPage] = useState(1);
   const [categoryModalOpen, setCategoryModalOpen] = useState(false);
   const [categoryColor, setCategoryColor] = useState("#7c3aed");
   const [categoryParentId, setCategoryParentId] = useState("");
+  const [categoryKind, setCategoryKind] = useState<Category["kind"]>("expense");
   const [categorySaveError, setCategorySaveError] = useState("");
+  const [categoryDeleteTarget, setCategoryDeleteTarget] = useState<Category | null>(null);
+  const [categoryDeleteError, setCategoryDeleteError] = useState("");
+  const [categoryDeleting, setCategoryDeleting] = useState(false);
   const [brokerConfigured, setBrokerConfigured] = useState(false);
   const [brokerTokenInput, setBrokerTokenInput] = useState("");
   const [brokerStatusError, setBrokerStatusError] = useState("");
@@ -346,10 +412,28 @@ function App() {
   const [brokerOperationsLoading, setBrokerOperationsLoading] = useState(false);
   const [brokerOperationsError, setBrokerOperationsError] = useState("");
   const [brokerOperationsPage, setBrokerOperationsPage] = useState(1);
+  const [brokerOperationPeriod, setBrokerOperationPeriod] = useState("all");
+  const [brokerOperationFrom, setBrokerOperationFrom] = useState("");
+  const [brokerOperationTo, setBrokerOperationTo] = useState("");
+  const [brokerOperationKind, setBrokerOperationKind] = useState("all");
+  const [brokerOperationAccount, setBrokerOperationAccount] = useState("all");
+  const [brokerOperationInstrument, setBrokerOperationInstrument] = useState("all");
+  const [brokerOperationSearch, setBrokerOperationSearch] = useState("");
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState("");
   const [backupError, setBackupError] = useState("");
   const backupFileInputRef = useRef<HTMLInputElement>(null);
+  const accountFormRef = useRef<HTMLFormElement>(null);
+  const accountAdjustmentDecision = useRef<boolean | null>(null);
+
+  useEffect(() => {
+    if (!accountModalOpen) return;
+    const type = editingAccount?.account_type === "Займы"
+      ? "Кредитный счёт"
+      : editingAccount?.account_type || "Карта";
+    setAccountType(type);
+    setAccountLiquid(editingAccount ? editingAccount.is_liquid : isLiquidAccountType(type));
+  }, [accountModalOpen, editingAccount]);
 
   const sortedCategories = useMemo(() => {
     const collator = new Intl.Collator("ru", { sensitivity: "base" });
@@ -369,7 +453,78 @@ function App() {
     () => new Map(categories.map((category) => [category.name, category])),
     [categories],
   );
-  const categorySuggestions = sortedCategories.filter((category) => category.parent_id !== null);
+  const categoryKindByName = useMemo(() => {
+    const kindsByName = new Map<string, Set<"income" | "expense">>();
+    transactions.forEach((transaction) => {
+      if ((transaction.kind !== "income" && transaction.kind !== "expense") || !transaction.category) return;
+      const kinds = kindsByName.get(transaction.category) || new Set<"income" | "expense">();
+      kinds.add(transaction.kind);
+      kindsByName.set(transaction.category, kinds);
+    });
+    const result = new Map<string, Category["kind"]>();
+    categories.forEach((category) => {
+      const usedKinds = kindsByName.get(category.name);
+      const inferredKind = category.kind === "both" && usedKinds?.size === 1
+        ? usedKinds.values().next().value
+        : category.kind;
+      result.set(category.name, inferredKind || category.kind);
+    });
+    categories.forEach((parent) => {
+      if (result.get(parent.name) !== "both" || kindsByName.has(parent.name)) return;
+      const childKinds = new Set(categories
+        .filter((category) => category.parent_id === parent.id)
+        .map((category) => result.get(category.name))
+        .filter((kind): kind is "income" | "expense" => kind === "income" || kind === "expense"));
+      if (childKinds.size === 1) result.set(parent.name, childKinds.values().next().value || "both");
+    });
+    categories.forEach((category) => {
+      if (result.get(category.name) !== "both" || kindsByName.has(category.name) || category.parent_id === null) return;
+      const parent = categories.find((item) => item.id === category.parent_id);
+      const parentKind = parent ? result.get(parent.name) : null;
+      if (parentKind === "income" || parentKind === "expense") {
+        result.set(category.name, parentKind);
+        return;
+      }
+      const siblingKinds = new Set(categories
+        .filter((item) => item.parent_id === category.parent_id && item.id !== category.id)
+        .map((item) => result.get(item.name))
+        .filter((kind): kind is "income" | "expense" => kind === "income" || kind === "expense"));
+      if (siblingKinds.size === 1) result.set(category.name, siblingKinds.values().next().value || "both");
+    });
+    return result;
+  }, [categories, transactions]);
+  const operationCategoryOptions = sortedCategories.filter(
+    (category) => !categories.some((child) => child.parent_id === category.id),
+  );
+  const categorySuggestions = operationCategoryOptions.filter(
+    (category) => categoryKindByName.get(category.name) === "both" || categoryKindByName.get(category.name) === transactionKind,
+  );
+  const usedTags = useMemo(() => {
+    const seen = new Set<string>();
+    return transactions.flatMap((transaction) => (transaction.tags || "").split(","))
+      .map((tag) => tag.trim())
+      .filter((tag) => {
+        const key = tag.toLocaleLowerCase("ru-RU");
+        if (!tag || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((left, right) => left.localeCompare(right, "ru"));
+  }, [transactions]);
+  const assignedTags = transactionTagsInput.split(",").map((tag) => tag.trim()).filter(Boolean);
+  const suggestedTags = usedTags.filter((tag) =>
+    !assignedTags.some((assigned) => assigned.toLocaleLowerCase("ru-RU") === tag.toLocaleLowerCase("ru-RU")),
+  );
+  const selectedTransactionKinds = new Set(
+    transactions.filter((transaction) => selectedTransactions.includes(transaction.id)).map((transaction) => transaction.kind),
+  );
+  const selectedTransactionKind = selectedTransactionKinds.size === 1
+    ? selectedTransactionKinds.values().next().value
+    : null;
+  const bulkCategoryOptions = operationCategoryOptions.filter((category) =>
+    categoryKindByName.get(category.name) === "both"
+    || categoryKindByName.get(category.name) === selectedTransactionKind,
+  );
   const calculatedTransactionAmount = useMemo(
     () => evaluateAmountExpression(transactionAmountInput),
     [transactionAmountInput],
@@ -730,17 +885,38 @@ function App() {
     setAccountSaving(true);
     setAccountSaveError("");
     const form = new FormData(event.currentTarget);
+    const newBalance = Number(form.get("balance"));
+    const balanceChanged = editingAccount !== null && Math.abs(newBalance - editingAccount.balance) > 1e-9;
+    if (balanceChanged && accountAdjustmentDecision.current === null) {
+      setAccountAdjustmentPrompt({
+        difference: newBalance - (editingAccount?.balance || 0),
+        currency: editingAccount?.currency || "RUB",
+      });
+      setAccountSaving(false);
+      return;
+    }
+    const createAdjustment = balanceChanged && accountAdjustmentDecision.current === true;
+    accountAdjustmentDecision.current = null;
+    setAccountAdjustmentPrompt(null);
     const payload = {
       name: String(form.get("name")),
       bank: String(form.get("bank")),
-      account_type: String(form.get("account_type")),
-      balance: Number(form.get("balance")),
+      account_type: accountType,
+      balance: newBalance,
       currency: String(form.get("currency")),
       color: String(form.get("color")),
       include_in_total: form.get("include_in_total") === "on",
-      is_liquid: form.get("is_liquid") === "on",
+      is_liquid: accountLiquid,
       is_primary: form.get("is_primary") === "on",
       notes: String(form.get("notes") || ""),
+      interest_rate: String(form.get("interest_rate") || "").trim() === ""
+        ? null
+        : Number(form.get("interest_rate")),
+      interest_basis: String(form.get("interest_basis") || "daily"),
+      credit_amount: String(form.get("credit_amount") || "").trim() === ""
+        ? null
+        : Number(form.get("credit_amount")),
+      ...(createAdjustment ? { create_adjustment: true } : {}),
     };
     try {
       const response = await fetch(editingAccount ? `/api/accounts/${editingAccount.id}` : "/api/accounts", {
@@ -762,13 +938,18 @@ function App() {
           : `Не удалось сохранить счёт (ошибка ${response.status})`);
         return;
       }
-      const saved = await response.json();
+      const body = await response.json() as Account | { account: Account; transaction: Transaction };
+      const saved = "account" in body ? body.account : body;
       setAccounts((current) => editingAccount
         ? current.map((account) => account.id === saved.id ? saved : saved.is_primary ? { ...account, is_primary: false } : account)
         : [...current.map((account) => saved.is_primary ? { ...account, is_primary: false } : account), saved]);
       if (selectedAccount?.id === saved.id) setSelectedAccount(saved);
       setEditingAccount(null);
       setAccountModalOpen(false);
+      if ("transaction" in body) {
+        setTransactions((current) => [body.transaction, ...current]);
+        openTransactionEditor(body.transaction);
+      }
       refreshSummary();
     } catch (error) {
       setAccountSaveError(error instanceof Error ? `Ошибка соединения: ${error.message}` : "Не удалось связаться с сервером");
@@ -777,13 +958,30 @@ function App() {
     }
   }
 
+  function resolveAccountAdjustment(create: boolean) {
+    accountAdjustmentDecision.current = create;
+    setAccountAdjustmentPrompt(null);
+    accountFormRef.current?.requestSubmit();
+  }
+
   async function deleteAccount(account: Account) {
-    if (!window.confirm(`Удалить счёт «${account.name}»?`)) return;
-    const response = await fetch(`/api/accounts/${account.id}`, { method: "DELETE" });
-    if (response.ok) {
+    setAccountDeleteError("");
+    setAccountDeleting(true);
+    try {
+      const response = await fetch(`/api/accounts/${account.id}`, { method: "DELETE" });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { detail?: string } | null;
+        throw new Error(body?.detail || `Не удалось удалить счёт (ошибка ${response.status})`);
+      }
       setAccounts((current) => current.filter((item) => item.id !== account.id));
+      setTransactions((current) => current.filter((transaction) => transaction.account_id !== account.id));
       setSelectedAccount(null);
+      setAccountDeleteTarget(null);
       refreshSummary();
+    } catch (error) {
+      setAccountDeleteError(error instanceof Error ? error.message : "Не удалось связаться с сервером");
+    } finally {
+      setAccountDeleting(false);
     }
   }
 
@@ -836,8 +1034,12 @@ function App() {
       body: JSON.stringify(payload),
     });
     if (response.ok) {
-      const saved = await response.json();
-      setAccounts((current) => current.map((account) => account.id === saved.id ? saved : account));
+      const result = await response.json() as { account: Account; transaction: Transaction | null };
+      setAccounts((current) => current.map((account) => account.id === result.account.id ? result.account : account));
+      if (result.transaction) {
+        setTransactions((current) => [result.transaction!, ...current]);
+        openTransactionEditor(result.transaction);
+      }
       setReconcileModalOpen(false);
       refreshSummary();
     }
@@ -914,6 +1116,8 @@ function App() {
     setEditingTransaction(transaction);
     setTransactionKind(transaction.kind);
     setTransactionAmountInput(String(Math.abs(transaction.amount)));
+    setTransactionCategoryInput(transaction.category || "");
+    setTransactionTagsInput(transaction.tags || "");
     setTransactionSaveError("");
     setTransactionModalOpen(true);
   }
@@ -1079,33 +1283,73 @@ function App() {
   }
 
   async function deleteTransaction(transaction: Transaction) {
-    if (!window.confirm(`Удалить операцию «${transaction.title}»?`)) return;
-    const response = await fetch(`/api/transactions/${transaction.id}`, { method: "DELETE" });
-    if (response.ok) {
+    setTransactionDeleteError("");
+    setTransactionDeleteSaving(true);
+    try {
+      const response = await fetch(`/api/transactions/${transaction.id}`, { method: "DELETE" });
+      if (!response.ok) {
+        const error = await response.json().catch(() => null) as { detail?: string } | null;
+        throw new Error(error?.detail || `Не удалось удалить операцию (ошибка ${response.status})`);
+      }
       setTransactions((current) => current.filter((item) => transaction.transfer_group_id
         ? item.transfer_group_id !== transaction.transfer_group_id
         : item.id !== transaction.id));
-      setSelectedTransactions((current) => current.filter((id) => id !== transaction.id));
+      setSelectedTransactions((current) => current.filter((id) =>
+        transaction.transfer_group_id ? !transactions.some((item) => item.transfer_group_id === transaction.transfer_group_id && item.id === id) : id !== transaction.id,
+      ));
+      setTransactionDeleteTarget(null);
       await Promise.all([refreshAccounts(), refreshSummary()]);
+    } catch (error) {
+      setTransactionDeleteError(error instanceof Error ? error.message : "Не удалось удалить операцию");
+    } finally {
+      setTransactionDeleteSaving(false);
     }
   }
 
-  async function bulkTransactionAction(action: "delete" | "category" | "account") {
+  async function bulkTransactionAction(action: "delete" | "category") {
     if (selectedTransactions.length === 0) return;
-    if (action === "delete" && !window.confirm(`Удалить выбранные операции (${selectedTransactions.length})?`)) return;
-    const payload: { ids: number[]; category?: string; account_id?: number } = { ids: selectedTransactions };
-    if (action === "category") payload.category = window.prompt("Назначить категорию:", "") || undefined;
-    if (action === "account") payload.account_id = Number(window.prompt("ID счёта для переноса:", "") || 0) || undefined;
-    const response = await fetch(action === "delete" ? "/api/transactions/bulk-delete" : "/api/transactions/bulk", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (response.ok) {
-      const fresh = await fetch("/api/transactions");
-      if (fresh.ok) setTransactions(await fresh.json());
+    if (action === "category" && transactions.some((transaction) =>
+      selectedTransactions.includes(transaction.id) && transaction.kind === "transfer",
+    )) {
+      setBulkActionError("Сначала снимите выбор с переводов — им нельзя назначить категорию.");
+      return;
+    }
+    if (action === "category" && !bulkCategoryInput) {
+      setBulkActionError("Выберите категорию");
+      return;
+    }
+    setBulkActionError("");
+    setBulkActionSaving(true);
+    try {
+      const payload: { ids: number[]; category?: string } = { ids: selectedTransactions };
+      if (action === "category") payload.category = bulkCategoryInput;
+      const response = await fetch(action === "delete" ? "/api/transactions/bulk-delete" : "/api/transactions/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => null) as { detail?: string } | null;
+        throw new Error(error?.detail || `Не удалось выполнить массовое действие (ошибка ${response.status})`);
+      }
+      if (action === "delete") {
+        const fresh = await fetch("/api/transactions");
+        if (!fresh.ok) throw new Error(`Не удалось обновить список операций (ошибка ${fresh.status})`);
+        setTransactions(await fresh.json());
+        setBulkDeleteModalOpen(false);
+        await Promise.all([refreshAccounts(), refreshSummary()]);
+      } else {
+        setTransactions((current) => current.map((transaction) =>
+          selectedTransactions.includes(transaction.id) ? { ...transaction, category: bulkCategoryInput } : transaction,
+        ));
+        setBulkCategoryModalOpen(false);
+      }
       setSelectedTransactions([]);
-      await Promise.all([refreshAccounts(), refreshSummary()]);
+      setBulkCategoryInput("");
+    } catch (error) {
+      setBulkActionError(error instanceof Error ? error.message : "Не удалось выполнить массовое действие");
+    } finally {
+      setBulkActionSaving(false);
     }
   }
 
@@ -1119,6 +1363,7 @@ function App() {
       name: String(form.get("name")),
       parent_id: parentId,
       color: parent?.color || String(form.get("color") || "#7c3aed"),
+      kind: parent?.kind || categoryKind,
     };
     try {
       const response = await fetch("/api/categories", {
@@ -1148,12 +1393,26 @@ function App() {
   }
 
   async function deleteCategory(category: Category) {
-    if (!window.confirm(`Удалить категорию «${category.name}»?`)) return;
-    const response = await fetch(`/api/categories/${category.id}`, { method: "DELETE" });
-    if (response.ok) {
+    setCategoryDeleteError("");
+    setCategoryDeleting(true);
+    try {
+      const response = await fetch(`/api/categories/${category.id}`, { method: "DELETE" });
+      if (!response.ok) {
+        const error = await response.json().catch(() => null) as { detail?: string } | null;
+        throw new Error(error?.detail || `Не удалось удалить категорию (ошибка ${response.status})`);
+      }
       setCategories((current) => current
         .filter((item) => item.id !== category.id)
         .map((item) => item.parent_id === category.id ? { ...item, parent_id: category.parent_id } : item));
+      setTransactions((current) => current.map((transaction) =>
+        transaction.category === category.name ? { ...transaction, category: "" } : transaction,
+      ));
+      setCategoryFilter((current) => current === category.name ? "all" : current);
+      setCategoryDeleteTarget(null);
+    } catch (error) {
+      setCategoryDeleteError(error instanceof Error ? error.message : "Не удалось удалить категорию");
+    } finally {
+      setCategoryDeleting(false);
     }
   }
 
@@ -1187,8 +1446,28 @@ function App() {
       const group = accountGroup(account);
       groups.set(group, [...(groups.get(group) || []), account]);
     });
-    return [...groups.entries()];
+    return ["Дебетовые и наличные", "Накопления и вклады", "Кредиты и долги"]
+      .flatMap((name) => groups.has(name) ? [[name, groups.get(name)!] as [string, Account[]]] : []);
   }, [accounts]);
+  const accountTotals = useMemo(() => {
+    const included = activeAccounts.filter((account) => account.include_in_total);
+    return {
+      assets: included.reduce((sum, account) => sum + Math.max(account.balance, 0), 0),
+      debts: included.reduce((sum, account) => sum + Math.max(-account.balance, 0), 0),
+      net: included.reduce((sum, account) => sum + account.balance, 0),
+    };
+  }, [accounts]);
+  const accountLastActivity = useMemo(() => {
+    const latestByAccount = new Map<number, string>();
+    transactions.forEach((transaction) => {
+      if (transaction.account_id == null) return;
+      const current = latestByAccount.get(transaction.account_id);
+      if (!current || new Date(transaction.date).getTime() > new Date(current).getTime()) {
+        latestByAccount.set(transaction.account_id, transaction.date);
+      }
+    });
+    return latestByAccount;
+  }, [transactions]);
   const accountNameById = useMemo(
     () => new Map(accounts.map((account) => [account.id, account.name])),
     [accounts],
@@ -1204,6 +1483,10 @@ function App() {
     const selectedPeriodLabel = dashboardPeriod === "year"
       ? `Год ${now.getFullYear()}`
       : selectedMonth.toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
+    const currentMonthTransactions = transactions.filter((transaction) => {
+      const date = new Date(transaction.date);
+      return date >= currentMonthStart && date < new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    });
     const periodTransactions = transactions.filter((transaction) => {
       const date = new Date(transaction.date);
       return dashboardPeriod === "year"
@@ -1217,7 +1500,15 @@ function App() {
       .filter((transaction) => transaction.kind === "expense")
       .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
     const cashFlow = income - expense;
-    const savingsRate = income > 0 ? (cashFlow / income) * 100 : 0;
+    const currentMonthIncome = currentMonthTransactions
+      .filter((transaction) => transaction.kind === "income")
+      .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
+    const currentMonthExpense = currentMonthTransactions
+      .filter((transaction) => transaction.kind === "expense")
+      .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
+    const savingsRate = currentMonthIncome > 0
+      ? ((currentMonthIncome - currentMonthExpense) / currentMonthIncome) * 100
+      : 0;
     const annualTransactions = transactions.filter((transaction) => {
       const date = new Date(transaction.date);
       return date >= currentYearStart && date < new Date(now.getFullYear() + 1, 0, 1);
@@ -1254,6 +1545,14 @@ function App() {
         })
         .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
     }).reduce((sum, value) => sum + value, 0) / 6;
+    const fireExpenseStart = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+    const fireExpense = transactions
+      .filter((transaction) => {
+        const date = new Date(transaction.date);
+        return date >= fireExpenseStart && date <= now && transaction.kind === "expense";
+      })
+      .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
+    const fireAverageMonthlyExpense = fireExpense / 12;
 
     const chartData = Array.from({ length: 12 }, (_, index) => {
       const monthStart = new Date(now.getFullYear(), now.getMonth() - 11 + index, 1);
@@ -1270,6 +1569,8 @@ function App() {
         expense: monthTransactions
           .filter((transaction) => transaction.kind === "expense")
           .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0),
+        hasIncomeTransactions: monthTransactions.some((transaction) => transaction.kind === "income"),
+        hasExpenseTransactions: monthTransactions.some((transaction) => transaction.kind === "expense"),
       };
     });
     const monthlyRangeStart = new Date(now.getFullYear(), now.getMonth() - 11, 1);
@@ -1278,14 +1579,25 @@ function App() {
       ? `${monthlyRangeStart.toLocaleDateString("ru-RU", { month: "long" })} — ${monthlyRangeEnd.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}`
       : `${monthlyRangeStart.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })} — ${monthlyRangeEnd.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}`;
     const getTrend = (key: "income" | "expense") => {
-      const values = chartData.map((item) => item[key]);
-      const average = values.reduce((sum, value) => sum + value, 0) / Math.max(values.length, 1);
-      const midpoint = (values.length - 1) / 2;
-      const denominator = values.reduce((sum, _value, index) => sum + (index - midpoint) ** 2, 0);
+      const activeMonths = chartData
+        .map((item, index) => ({
+          index,
+          value: item[key],
+          hasTransactions: key === "income" ? item.hasIncomeTransactions : item.hasExpenseTransactions,
+        }))
+        .filter((month) => month.hasTransactions);
+      if (activeMonths.length < 3) return chartData.map(() => null);
+
+      const averageX = activeMonths.reduce((sum, month) => sum + month.index, 0) / activeMonths.length;
+      const averageY = activeMonths.reduce((sum, month) => sum + month.value, 0) / activeMonths.length;
+      const denominator = activeMonths.reduce((sum, month) => sum + (month.index - averageX) ** 2, 0);
       const slope = denominator
-        ? values.reduce((sum, value, index) => sum + (index - midpoint) * (value - average), 0) / denominator
+        ? activeMonths.reduce((sum, month) => sum + (month.index - averageX) * (month.value - averageY), 0) / denominator
         : 0;
-      return values.map((_value, index) => average + slope * (index - midpoint));
+      return chartData.map((_month, index) => {
+        if (!activeMonths.some((month) => month.index === index)) return null;
+        return Math.max(0, averageY + slope * (index - averageX));
+      });
     };
     const incomeTrend = getTrend("income");
     const expenseTrend = getTrend("expense");
@@ -1306,20 +1618,21 @@ function App() {
       .map(([name, value], index) => ({
         name,
         value,
-        color: categories.find((category) => category.name === name)?.color || categoryColors[index % categoryColors.length],
+        color: "#f43f5e",
       }))
       .sort((left, right) => right.value - left.value);
+    const currentMonthExpenseByCategory = new Map<string, number>();
+    currentMonthTransactions
+      .filter((transaction) => transaction.kind === "expense")
+      .forEach((transaction) => {
+        const category = transaction.category || "Без категории";
+        currentMonthExpenseByCategory.set(category, (currentMonthExpenseByCategory.get(category) || 0) + Math.abs(transaction.amount));
+      });
+    const expenseCategories = [...currentMonthExpenseByCategory.entries()]
+      .map(([name, value]) => ({ name, value, color: "#f43f5e" }))
+      .sort((left, right) => right.value - left.value)
+      .slice(0, 5);
     const otherCategories = rankedExpenseCategories.slice(5);
-    const expenseCategories = rankedExpenseCategories.length > 6
-      ? [
-        ...rankedExpenseCategories.slice(0, 5),
-        {
-          name: "Другие категории",
-          value: otherCategories.reduce((sum, item) => sum + item.value, 0),
-          color: "#71717a",
-        },
-      ]
-      : rankedExpenseCategories.slice(0, 6);
 
     const paceStart = dashboardPeriod === "year" ? currentYearStart : selectedMonth;
     const daysInYear = new Date(now.getFullYear(), 1, 29).getDate() === 29 ? 366 : 365;
@@ -1340,6 +1653,7 @@ function App() {
       const date = new Date(paceStart.getFullYear(), paceStart.getMonth(), paceStart.getDate() + index);
       runningExpense += expensesByDate.get(dateKey(date)) || 0;
       const dayNumber = index + 1;
+      const ideal = (periodBudget * dayNumber) / paceDayCount;
       return {
         dayIndex: dayNumber,
         day: dashboardPeriod === "year" && date.getDate() === 1
@@ -1348,12 +1662,16 @@ function App() {
         isToday: dateKey(date) === dateKey(now),
         isElapsed: date <= now,
         actual: date <= now ? runningExpense : null,
-        ideal: (periodBudget * dayNumber) / paceDayCount,
+        ideal,
       };
     });
     const paceTodayDayIndex = pace.find((item) => item.isToday)?.dayIndex ?? null;
     const paceActual = [...pace].reverse().find((item) => item.isElapsed)?.actual ?? 0;
     const paceOverBudget = paceActual > periodBudget;
+    const paceComparedPlan = [...pace].reverse().find((item) => item.isElapsed);
+    const paceAbovePlan = paceComparedPlan !== undefined && paceComparedPlan.actual !== null
+      ? paceComparedPlan.actual > paceComparedPlan.ideal
+      : false;
     const paceYAxisStep = Math.max(1000, Math.ceil(Math.max(paceActual, periodBudget) / 4 / 5000) * 5000);
     const paceYAxisMax = Math.max(paceYAxisStep, Math.ceil(Math.max(paceActual, periodBudget) / paceYAxisStep) * paceYAxisStep);
     const paceYAxisTicks = Array.from(
@@ -1361,15 +1679,30 @@ function App() {
       (_, index) => index * paceYAxisStep,
     );
 
-    const calendarStart = dashboardPeriod === "year" ? currentYearStart : selectedMonth;
-    const calendarDayCount = dashboardPeriod === "year"
+    const calendarIsYear = calendarSelection === "year";
+    const calendarMonthParts = calendarSelection.split("-").map(Number);
+    const selectedCalendarMonth = calendarIsYear
+      ? currentMonthStart
+      : new Date(calendarMonthParts[0], calendarMonthParts[1] - 1, 1);
+    const calendarStart = calendarIsYear ? currentYearStart : selectedCalendarMonth;
+    const calendarEnd = calendarIsYear
+      ? new Date(now.getFullYear() + 1, 0, 1)
+      : new Date(selectedCalendarMonth.getFullYear(), selectedCalendarMonth.getMonth() + 1, 1);
+    const calendarLabel = calendarIsYear
+      ? `За календарный год ${now.getFullYear()}`
+      : selectedCalendarMonth.toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
+    const calendarTransactions = transactions.filter((transaction) => {
+      const date = new Date(transaction.date);
+      return date >= calendarStart && date < calendarEnd;
+    });
+    const calendarDayCount = calendarIsYear
       ? daysInYear
-      : new Date(selectedMonth.getFullYear(), selectedMonth.getMonth() + 1, 0).getDate();
+      : new Date(selectedCalendarMonth.getFullYear(), selectedCalendarMonth.getMonth() + 1, 0).getDate();
     const calendarOffset = (calendarStart.getDay() + 6) % 7;
     const calendarDays = Array.from({ length: calendarDayCount }, (_, index) => {
       const date = new Date(calendarStart.getFullYear(), calendarStart.getMonth(), calendarStart.getDate() + index);
       const key = dateKey(date);
-      const dayTransactions = periodTransactions.filter((transaction) => dateKey(new Date(transaction.date)) === key);
+      const dayTransactions = calendarTransactions.filter((transaction) => dateKey(new Date(transaction.date)) === key);
       return {
         key,
         day: date.getDate(),
@@ -1387,9 +1720,20 @@ function App() {
       const date = new Date(`${day.key}T00:00:00`);
       return date <= now && day.expense === 0;
     }).length;
-    const recentTransactions = [...periodTransactions]
+    const recentTransactions = [...transactions]
       .sort((left, right) => new Date(right.date).getTime() - new Date(left.date).getTime())
       .slice(0, 7);
+    const earliestTransactionMonth = transactions.reduce((earliest, transaction) => {
+      const date = new Date(transaction.date);
+      return Number.isNaN(date.getTime()) || date >= earliest ? earliest : new Date(date.getFullYear(), date.getMonth(), 1);
+    }, currentMonthStart);
+    const calendarMonthOptions: { value: string; label: string }[] = [];
+    for (let date = earliestTransactionMonth; date <= currentMonthStart; date = new Date(date.getFullYear(), date.getMonth() + 1, 1)) {
+      calendarMonthOptions.push({
+        value: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`,
+        label: date.toLocaleDateString("ru-RU", { month: "long", year: "numeric" }),
+      });
+    }
 
     const netWorthHistory = Array.from({ length: 6 }, (_, index) => {
       const date = new Date(now.getFullYear(), now.getMonth() - (5 - index), 1);
@@ -1440,6 +1784,8 @@ function App() {
       liquidAndInvestments: liquidFunds + investmentValue,
       investmentValue,
       averageMonthlyExpense,
+      fireAverageMonthlyExpense,
+      firePercent: fireAverageMonthlyExpense > 0 ? (netWorth / (fireAverageMonthlyExpense * 300)) * 100 : null,
       monthlyPlan,
       runway: averageMonthlyExpense > 0 ? liquidFunds / averageMonthlyExpense : null,
       monthly,
@@ -1450,24 +1796,28 @@ function App() {
       paceTodayDayIndex,
       paceActual,
       paceOverBudget,
+      paceAbovePlan,
       paceYAxisMax,
       paceYAxisTicks,
       periodBudget,
       calendarDays,
       calendarOffset,
       calendarWeekCount,
+      calendarIsYear,
+      calendarLabel,
+      calendarMonthOptions,
       maximumDailyExpense,
       noSpendDays,
       recentTransactions,
       netWorthHistory,
       previousChange,
     };
-  }, [accounts, assets, brokerPortfolio, categories, dashboardPeriod, monthlyBudget, transactions]);
+  }, [accounts, assets, brokerPortfolio, calendarSelection, categories, dashboardPeriod, monthlyBudget, transactions]);
   const overviewMoney = (value: number) => displayCurrency === "USD" && usdRate
     ? formatMoney(value / usdRate, "USD")
     : formatMoney(value, "RUB");
   const overviewAxisValue = (value: number) => financialAmountsHidden
-    ? "***"
+    ? "••••"
     : new Intl.NumberFormat("ru-RU", {
       notation: "compact",
       maximumFractionDigits: 1,
@@ -1499,9 +1849,7 @@ function App() {
   function openExpenseCategory(category: string) {
     setCategoryFilter(category === "Другие категории" ? "__other__" : category === "Без категории" ? "" : category);
     setKindFilter("expense");
-    setPeriodPreset(dashboardPeriod === "year"
-      ? "year"
-      : dashboardPeriod === "previous_month" ? "last_month" : "month");
+    setPeriodPreset("month");
     setAccountFilter("all");
     setTransactionSearch("");
     setOperationPage(1);
@@ -1558,9 +1906,44 @@ function App() {
     (_, index) => operationPageWindowStart + index,
   );
   const operationPageWindowEnd = operationPageWindowStart + operationPageNumbers.length - 1;
-  const brokerOperationsPageCount = Math.max(1, Math.ceil(brokerOperations.length / operationPageSize));
+  const filteredBrokerOperations = useMemo(() => {
+    const now = new Date();
+    let from: Date | null = null;
+    let to: Date | null = null;
+    if (brokerOperationPeriod === "today") {
+      from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      to = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
+    } else if (brokerOperationPeriod === "month") {
+      from = new Date(now.getFullYear(), now.getMonth(), 1);
+      to = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+    } else if (brokerOperationPeriod === "last_month") {
+      from = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      to = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59);
+    } else if (brokerOperationPeriod === "year") {
+      from = new Date(now.getFullYear(), 0, 1);
+      to = new Date(now.getFullYear(), 11, 31, 23, 59, 59);
+    } else if (brokerOperationPeriod === "custom") {
+      from = brokerOperationFrom ? new Date(`${brokerOperationFrom}T00:00:00`) : null;
+      to = brokerOperationTo ? new Date(`${brokerOperationTo}T23:59:59`) : null;
+    }
+    const search = brokerOperationSearch.trim().toLocaleLowerCase("ru-RU");
+    return brokerOperations.filter((operation) => {
+      const date = new Date(operation.date);
+      if (from && date < from) return false;
+      if (to && date > to) return false;
+      if (brokerOperationKind === "income" && operation.amount <= 0) return false;
+      if (brokerOperationKind === "expense" && operation.amount >= 0) return false;
+      if (brokerOperationKind === "transfer" && operation.amount !== 0) return false;
+      if (brokerOperationAccount !== "all" && operation.account_id !== brokerOperationAccount) return false;
+      if (brokerOperationInstrument !== "all" && operation.instrument_id !== brokerOperationInstrument) return false;
+      if (search && !`${operation.description} ${operation.account_name} ${operation.instrument_id} ${operation.amount}`.toLocaleLowerCase("ru-RU").includes(search)) return false;
+      return true;
+    }).sort((left, right) => new Date(right.date).getTime() - new Date(left.date).getTime());
+  }, [brokerOperations, brokerOperationPeriod, brokerOperationFrom, brokerOperationTo, brokerOperationKind, brokerOperationAccount, brokerOperationInstrument, brokerOperationSearch]);
+  const brokerOperationInstruments = [...new Set(brokerOperations.map((operation) => operation.instrument_id).filter(Boolean))].sort();
+  const brokerOperationsPageCount = Math.max(1, Math.ceil(filteredBrokerOperations.length / operationPageSize));
   const currentBrokerOperationsPage = Math.min(brokerOperationsPage, brokerOperationsPageCount);
-  const paginatedBrokerOperations = brokerOperations.slice(
+  const paginatedBrokerOperations = filteredBrokerOperations.slice(
     (currentBrokerOperationsPage - 1) * operationPageSize,
     currentBrokerOperationsPage * operationPageSize,
   );
@@ -1576,6 +1959,9 @@ function App() {
   useEffect(() => {
     setOperationPage(1);
   }, [periodPreset, dateFrom, dateTo, kindFilter, accountFilter, categoryFilter, transactionSearch]);
+  useEffect(() => {
+    setBrokerOperationsPage(1);
+  }, [brokerOperationPeriod, brokerOperationFrom, brokerOperationTo, brokerOperationKind, brokerOperationAccount, brokerOperationInstrument, brokerOperationSearch]);
   const operationKpi = useMemo(() => {
     const income = filteredTransactions.filter((item) => item.kind === "income").reduce((sum, item) => sum + Math.abs(item.amount), 0);
     const expense = filteredTransactions.filter((item) => item.kind === "expense").reduce((sum, item) => sum + Math.abs(item.amount), 0);
@@ -1611,6 +1997,8 @@ function App() {
         setEditingTransaction(null);
         setTransactionKind("expense");
         setTransactionAmountInput("");
+        setTransactionCategoryInput("");
+        setTransactionTagsInput("");
         setTransactionSaveError("");
         setTransactionModalOpen(true);
       }
@@ -1659,9 +2047,10 @@ function App() {
     });
   }, [selectedAccount, selectedAccountTransactions]);
 
+  const categoryDeleteCount = categoryDeleteTarget
+    ? transactions.filter((transaction) => transaction.category === categoryDeleteTarget.name).length
+    : 0;
   const today = new Date();
-  const previousMonthLabel = new Date(today.getFullYear(), today.getMonth() - 1, 1)
-    .toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
   const currentMonthLabel = today.toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
   const titleMap: Record<string, string> = {
     "Обзор": "Финансовый обзор",
@@ -1686,8 +2075,8 @@ function App() {
           <NavItem icon={<WalletCards size={18} />} label="Счета" active={activeNav === "Счета"} onClick={() => setActiveNav("Счета")} />
           <NavItem icon={<ArrowDownLeft size={18} />} label="Операции" active={activeNav === "Операции"} onClick={() => setActiveNav("Операции")} />
           <NavItem icon={<WalletCards size={18} />} label="Бюджет" active={activeNav === "Бюджет"} onClick={() => setActiveNav("Бюджет")} />
-          <NavItem icon={<TrendingUp size={18} />} label="Инвестиции" active={activeNav === "Инвестиции"} onClick={() => setActiveNav("Инвестиции")} />
           <NavItem icon={<BarChart3 size={18} />} label="Аналитика" active={activeNav === "Аналитика"} onClick={() => setActiveNav("Аналитика")} />
+          <NavItem icon={<TrendingUp size={18} />} label="Инвестиции" active={activeNav === "Инвестиции"} onClick={() => { setInvestmentPage("portfolio"); setActiveNav("Инвестиции"); }} />
         </nav>
         <div className="mt-auto space-y-1">
           <NavItem icon={<Settings size={18} />} label="Настройки" active={activeNav === "Настройки"} onClick={() => setActiveNav("Настройки")} />
@@ -1703,15 +2092,6 @@ function App() {
           <div className="flex flex-wrap items-center justify-end gap-2">
             {activeNav === "Обзор" && (
               <>
-                <DashboardPeriodSelect
-                  value={dashboardPeriod}
-                  onChange={setDashboardPeriod}
-                  options={[
-                    { value: "month", label: currentMonthLabel },
-                    { value: "previous_month", label: previousMonthLabel },
-                    { value: "year", label: `Год ${today.getFullYear()}` },
-                  ]}
-                />
                 <div className="flex h-9 items-center rounded-lg border border-zinc-200 p-0.5 text-xs dark:border-white/[0.08]">
                   <button onClick={() => setDisplayCurrency("RUB")} aria-pressed={displayCurrency === "RUB"} className={`h-8 rounded-md px-2 ${displayCurrency === "RUB" ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}>₽</button>
                   <button onClick={() => setDisplayCurrency("USD")} disabled={usdRate === null} aria-pressed={displayCurrency === "USD"} title={usdRateError || (usdRate ? `Курс ЦБ РФ на ${usdRateDate}: 1 USD = ${formatMoney(usdRate)}` : "Загрузка курса ЦБ РФ")} className={`h-8 rounded-md px-2 disabled:cursor-not-allowed disabled:opacity-40 ${displayCurrency === "USD" ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}>$</button>
@@ -1746,6 +2126,18 @@ function App() {
                 <h1 className="text-2xl font-semibold">Счета</h1>
                 <p className="mt-1 text-sm text-zinc-500">Ваши карты, накопления и вклады · перетащите карточку, чтобы изменить порядок</p>
               </div>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <Card><p className="text-xs text-zinc-500">Всего активов</p><p className="mt-2 text-xl font-semibold text-zinc-900 dark:text-white">{formatMoney(accountTotals.assets)}</p></Card>
+                <Card><p className="text-xs text-zinc-500">Всего долгов</p><p className="mt-2 text-xl font-semibold text-rose-500">{formatMoney(accountTotals.debts)}</p></Card>
+                <Card><p className="text-xs text-zinc-500">Итоговый баланс</p><p className={`mt-2 text-xl font-semibold ${accountTotals.net < 0 ? "text-rose-500" : "text-emerald-500"}`}>{formatMoney(accountTotals.net)}</p></Card>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="text-sm text-zinc-500">Отображение счетов</span>
+                <div className="flex h-9 items-center rounded-lg border border-zinc-200 p-0.5 text-xs dark:border-white/[0.08]">
+                  <button type="button" onClick={() => setAccountDisplayMode("grid")} aria-pressed={accountDisplayMode === "grid"} className={`h-8 rounded-md px-3 ${accountDisplayMode === "grid" ? "bg-violet-500/10 font-semibold text-violet-600" : "text-zinc-500"}`}>Сетка и сортировка</button>
+                  <button type="button" onClick={() => setAccountDisplayMode("grouped")} aria-pressed={accountDisplayMode === "grouped"} className={`h-8 rounded-md px-3 ${accountDisplayMode === "grouped" ? "bg-violet-500/10 font-semibold text-violet-600" : "text-zinc-500"}`}>По категориям</button>
+                </div>
+              </div>
               {accountOrderError && <p role="alert" className="text-sm text-rose-500">{accountOrderError}</p>}
               {activeAccounts.length === 0 ? (
                 <button
@@ -1763,7 +2155,7 @@ function App() {
                 </button>
               ) : (
                 <>
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+                  {accountDisplayMode === "grid" && <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
                     {activeAccounts.map((account) => (
                       <button
                         key={account.id}
@@ -1805,7 +2197,21 @@ function App() {
                         </div>
                         <span className="mt-4 w-full truncate text-sm font-semibold">{account.name}</span>
                         <span className="mt-1 w-full truncate text-xs text-zinc-500">{account.bank || "Банк не указан"} · {account.account_type}</span>
-                        <span className={`mt-auto pt-4 text-lg font-semibold ${account.balance < 0 ? "text-rose-500" : ""}`}>{formatMoney(account.balance, account.currency)}</span>
+                        <div className="mt-auto flex h-16 flex-col justify-end">
+                          <span className={`text-lg font-semibold ${account.balance < 0 ? "text-rose-500" : "text-zinc-900 dark:text-white"}`}>{formatMoney(account.balance, account.currency)}</span>
+                          {account.interest_rate !== null && account.interest_rate > 0 && isSavingsAccount(account.account_type) ? (
+                            <span className="mt-2 h-4 max-w-full truncate rounded-full bg-emerald-500/10 px-2 text-[10px] font-medium leading-4 text-emerald-600 dark:text-emerald-400" title={`${account.interest_rate}% · ~${formatMoney(account.balance * account.interest_rate / 1200, account.currency)}/мес.`}>
+                              {account.interest_rate}% · ~{formatMoney(account.balance * account.interest_rate / 1200, account.currency)}/мес.
+                            </span>
+                          ) : isCreditAccount(account.account_type) && creditRepaymentLabel(account) ? (
+                            <span className="mt-2 h-4 max-w-full truncate rounded-full bg-emerald-500/10 px-2 text-[10px] font-medium leading-4 text-emerald-600 dark:text-emerald-400" title={creditRepaymentLabel(account) || undefined}>
+                              {creditRepaymentLabel(account)}
+                            </span>
+                          ) : <span aria-hidden="true" className="mt-2 h-4" />}
+                        </div>
+                        <span className="mt-2 text-[10px] text-zinc-500">
+                          {accountLastActivity.has(account.id) ? `Обновлено ${formatShortDate(accountLastActivity.get(account.id)!)}` : "Операций пока нет"}
+                        </span>
                       </button>
                     ))}
                     <button
@@ -1822,6 +2228,55 @@ function App() {
                       Добавить счёт
                     </button>
                   </div>
+                  }
+                  {accountDisplayMode === "grouped" && <div className="space-y-5">
+                    {accountGroups.map(([groupName, groupAccounts], index) => {
+                      const isExpanded = !collapsedAccountGroups.includes(groupName);
+                      const subtotal = groupAccounts
+                        .filter((account) => account.include_in_total)
+                        .reduce((sum, account) => sum + account.balance, 0);
+                      return (
+                      <section key={groupName} className="rounded-2xl border border-zinc-200 bg-white p-4 dark:border-white/[0.08] dark:bg-[#111114]">
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          aria-controls={`account-group-${index}`}
+                          onClick={() => setCollapsedAccountGroups((current) =>
+                            isExpanded ? [...current, groupName] : current.filter((name) => name !== groupName))}
+                          className="mb-3 flex w-full items-center justify-between gap-3 text-left"
+                        >
+                          <span className="flex items-center gap-2">
+                            <ChevronDown size={16} className={`text-zinc-500 transition-transform ${isExpanded ? "" : "-rotate-90"}`} />
+                            <span className="text-sm font-semibold">{groupName}</span>
+                          </span>
+                          <span className="text-sm font-semibold">{formatMoney(subtotal)}</span>
+                        </button>
+                        <div id={`account-group-${index}`} className={`${isExpanded ? "grid" : "hidden"} grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4`}>
+                          {groupAccounts.map((account) => (
+                            <button key={account.id} type="button" onClick={() => setSelectedAccount(account)} className="flex min-h-36 flex-col rounded-xl border border-zinc-200 p-4 text-left transition hover:border-violet-400 dark:border-white/[0.08]" style={{ borderTopColor: account.color, borderTopWidth: 3 }}>
+                              <span className="w-full truncate text-sm font-semibold">{account.name}</span>
+                              <span className="mt-1 w-full truncate text-xs text-zinc-500">{account.bank || "Банк не указан"} · {account.account_type}</span>
+                              <div className="mt-auto flex h-16 flex-col justify-end">
+                                <span className={`text-lg font-semibold ${account.balance < 0 ? "text-rose-500" : "text-zinc-900 dark:text-white"}`}>{formatMoney(account.balance, account.currency)}</span>
+                                {account.interest_rate !== null && account.interest_rate > 0 && isSavingsAccount(account.account_type) ? (
+                                  <span className="mt-2 h-4 max-w-full truncate rounded-full bg-emerald-500/10 px-2 text-[10px] font-medium leading-4 text-emerald-600 dark:text-emerald-400" title={`${account.interest_rate}% · ~${formatMoney(account.balance * account.interest_rate / 1200, account.currency)}/мес.`}>
+                                    {account.interest_rate}% · ~{formatMoney(account.balance * account.interest_rate / 1200, account.currency)}/мес.
+                                  </span>
+                                ) : isCreditAccount(account.account_type) && creditRepaymentLabel(account) ? (
+                                  <span className="mt-2 h-4 max-w-full truncate rounded-full bg-emerald-500/10 px-2 text-[10px] font-medium leading-4 text-emerald-600 dark:text-emerald-400" title={creditRepaymentLabel(account) || undefined}>
+                                    {creditRepaymentLabel(account)}
+                                  </span>
+                                ) : <span aria-hidden="true" className="mt-2 h-4" />}
+                              </div>
+                              <span className="mt-2 text-[10px] text-zinc-500">
+                                {accountLastActivity.has(account.id) ? `Обновлено ${formatShortDate(accountLastActivity.get(account.id)!)}` : "Операций пока нет"}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </section>
+                    );})}
+                  </div>}
                 </>
               )}
               {archivedAccounts.length > 0 && (
@@ -1830,7 +2285,7 @@ function App() {
                   <div className="mt-3 divide-y divide-zinc-100 dark:divide-white/[0.06]">
                     {archivedAccounts.map((account) => (
                       <button key={account.id} onClick={() => setSelectedAccount(account)} className="flex w-full items-center justify-between py-3 text-sm text-left">
-                        <span>{account.name}</span><span className={account.balance < 0 ? "text-rose-500" : ""}>{formatMoney(account.balance, account.currency)}</span>
+                        <span>{account.name}</span><span className={account.balance < 0 ? "text-rose-500" : "text-emerald-500"}>{formatMoney(account.balance, account.currency)}</span>
                       </button>
                     ))}
                   </div>
@@ -1851,6 +2306,7 @@ function App() {
                     onClick={() => {
                       setCategoryColor("#7c3aed");
                       setCategoryParentId("");
+                      setCategoryKind("expense");
                       setCategorySaveError("");
                       setCategoryModalOpen(true);
                     }}
@@ -1864,6 +2320,8 @@ function App() {
                       setTransactionKind("expense");
                       setTransferDebtType("none");
                       setTransactionAmountInput("");
+                      setTransactionCategoryInput("");
+                      setTransactionTagsInput("");
                       setTransactionSaveError("");
                       setTransactionModalOpen(true);
                     }}
@@ -1909,9 +2367,21 @@ function App() {
                   </label>
                   <select value={kindFilter} onChange={(event) => setKindFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все типы</option><option value="income">Доход</option><option value="expense">Расход</option><option value="transfer">Перевод</option></select>
                   <select value={accountFilter} onChange={(event) => setAccountFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все счета</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select>
-                  <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все категории</option><option value="">Без категории</option><option value="__other__">Другие категории</option>{sortedCategories.map((category) => <option key={category.id} value={category.name}>{category.parent_id ? "— " : ""}{category.name}</option>)}</select>
+                  <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все категории</option><option value="">Без категории</option>{operationCategoryOptions.map((category) => <option key={category.id} value={category.name}>{category.name}</option>)}</select>
                 </div>
               </Card>
+
+              {selectedTransactions.length > 0 && (
+                <Card className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-sm">Выбрано операций: {selectedTransactions.length}</span>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => { setBulkCategoryInput(""); setBulkActionError(""); setBulkCategoryModalOpen(true); }} className="h-9 rounded-lg border border-zinc-200 px-3 text-xs dark:border-white/[0.08]">Сменить категорию</button>
+                    <button type="button" onClick={() => { setBulkActionError(""); setBulkDeleteModalOpen(true); }} className="h-9 rounded-lg bg-rose-600 px-3 text-xs font-medium text-white">Удалить выбранные</button>
+                    <button type="button" onClick={() => setSelectedTransactions([])} className="h-9 rounded-lg px-3 text-xs text-zinc-500">Снять выбор</button>
+                  </div>
+                  {bulkActionError && <p role="alert" className="w-full text-xs text-rose-500">{bulkActionError}</p>}
+                </Card>
+              )}
 
               {transactionsByDay.length === 0 ? (
                 <Card><p className="py-8 text-center text-sm text-zinc-500">Операций за выбранный период нет</p></Card>
@@ -1928,7 +2398,16 @@ function App() {
                           const transactionCategory = categoryByName.get(transaction.category);
                           const uncategorized = isUncategorizedTransaction(transaction);
                           return (
-                            <div key={transaction.id} className={`flex items-center gap-3 py-3 ${uncategorized ? "rounded-lg bg-zinc-500/[0.05] px-2" : ""}`}>
+                            <div key={transaction.id} className={`group flex items-center gap-3 py-3 ${uncategorized ? "rounded-lg bg-zinc-500/[0.05] px-2" : ""}`}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Выбрать операцию ${transaction.title}`}
+                              checked={selectedTransactions.includes(transaction.id)}
+                              onChange={(event) => setSelectedTransactions((current) => event.target.checked
+                                ? [...current, transaction.id]
+                                : current.filter((id) => id !== transaction.id))}
+                              className="accent-violet-600 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 checked:opacity-100"
+                            />
                             <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${uncategorized ? "bg-zinc-500/10 text-zinc-400" : transaction.kind === "income" ? "bg-emerald-500/10 text-emerald-500" : transaction.kind === "transfer" ? "bg-zinc-500/10 text-zinc-500" : "bg-rose-500/10 text-rose-500"}`}>
                               {transaction.kind === "income" ? <ArrowDownLeft size={17} /> : transaction.kind === "transfer" ? <ArrowLeftRight size={17} /> : <ArrowUpRight size={17} />}
                             </span>
@@ -1947,7 +2426,7 @@ function App() {
                             <span className={`shrink-0 text-sm font-semibold ${uncategorized ? "text-zinc-400" : transaction.kind === "income" ? "text-emerald-500" : transaction.kind === "expense" ? "text-rose-500" : "text-zinc-500"}`}>
                               {visibleMoneySign(transaction.kind === "income" ? "+" : transaction.kind === "expense" || transaction.kind === "transfer" && transaction.amount < 0 ? "−" : transaction.kind === "transfer" ? "+" : "")}{formatMoney(Math.abs(transaction.amount))}
                             </span>
-                            <button onClick={() => deleteTransaction(transaction)} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500" aria-label="Удалить операцию"><Trash2 size={15} /></button>
+                            <button onClick={() => { setTransactionDeleteError(""); setTransactionDeleteTarget(transaction); }} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500" aria-label="Удалить операцию"><Trash2 size={15} /></button>
                           </div>
                           );
                         })}
@@ -2052,9 +2531,39 @@ function App() {
                   <Card><p role="alert" className="text-sm text-rose-500">{brokerOperationsError}</p><button onClick={() => setBrokerRefreshKey((key) => key + 1)} className="mt-3 h-9 rounded-lg border border-zinc-200 px-3 text-sm dark:border-white/[0.08]">Повторить загрузку</button></Card>
                 ) : (
                   <Card>
-                    <div className="flex items-center justify-between gap-3 border-b border-zinc-100 pb-3 dark:border-white/[0.06]">
-                      <h2 className="text-sm font-semibold">Все операции</h2>
-                      <span className="text-xs text-zinc-500">{brokerOperations.length} записей</span>
+                    <div className="space-y-3 border-b border-zinc-100 pb-3 dark:border-white/[0.06]">
+                      <div className="flex items-center justify-between gap-3">
+                        <h2 className="text-sm font-semibold">Все операции</h2>
+                        <span className="text-xs text-zinc-500">{filteredBrokerOperations.length} записей</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {[
+                          ["all", "Все время"],
+                          ["today", "Сегодня"],
+                          ["month", "Текущий месяц"],
+                          ["last_month", "Прошлый месяц"],
+                          ["year", "Год"],
+                          ["custom", "Период"],
+                        ].map(([period, label]) => (
+                          <button key={period} onClick={() => setBrokerOperationPeriod(period)} className={`h-9 rounded-lg px-3 text-xs ${brokerOperationPeriod === period ? "bg-violet-600 text-white" : "border border-zinc-200 dark:border-white/[0.08]"}`}>
+                            {period === "custom" && <CalendarDays className="mr-1 inline" size={13} />}{label}
+                          </button>
+                        ))}
+                        {brokerOperationPeriod === "custom" && <>
+                          <input type="date" aria-label="Начало периода брокерских операций" value={brokerOperationFrom} onChange={(event) => setBrokerOperationFrom(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-transparent px-2 text-xs dark:border-white/[0.08]" />
+                          <span className="text-xs text-zinc-500">—</span>
+                          <input type="date" aria-label="Конец периода брокерских операций" value={brokerOperationTo} onChange={(event) => setBrokerOperationTo(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-transparent px-2 text-xs dark:border-white/[0.08]" />
+                        </>}
+                      </div>
+                      <div className="grid gap-2 lg:grid-cols-[minmax(180px,1fr)_repeat(3,minmax(130px,auto))]">
+                        <label className="flex h-9 items-center gap-2 rounded-lg border border-zinc-200 px-3 dark:border-white/[0.08]">
+                          <Search size={14} className="text-zinc-400" />
+                          <input value={brokerOperationSearch} onChange={(event) => setBrokerOperationSearch(event.target.value)} placeholder="Поиск операций" autoComplete="off" className="min-w-0 flex-1 bg-transparent text-xs outline-none" />
+                        </label>
+                        <select aria-label="Тип брокерской операции" value={brokerOperationKind} onChange={(event) => setBrokerOperationKind(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все типы</option><option value="income">Поступление</option><option value="expense">Списание</option><option value="transfer">Без суммы</option></select>
+                        <select aria-label="Счёт брокерской операции" value={brokerOperationAccount} onChange={(event) => setBrokerOperationAccount(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все счета</option>{[...new Map(brokerOperations.map((operation) => [operation.account_id, operation.account_name])).entries()].map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select>
+                        <select aria-label="Инструмент брокерской операции" value={brokerOperationInstrument} onChange={(event) => setBrokerOperationInstrument(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все инструменты</option>{brokerOperationInstruments.map((instrument) => <option key={instrument} value={instrument}>{instrument}</option>)}</select>
+                      </div>
                     </div>
                     <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                       {paginatedBrokerOperations.map((operation) => (
@@ -2072,11 +2581,11 @@ function App() {
                           </span>
                         </div>
                       ))}
-                      {brokerOperations.length === 0 && <p className="py-10 text-center text-sm text-zinc-500">Операций по брокерским счетам нет.</p>}
+                      {filteredBrokerOperations.length === 0 && <p className="py-10 text-center text-sm text-zinc-500">{brokerOperations.length === 0 ? "Операций по брокерским счетам нет." : "Нет операций по выбранным фильтрам."}</p>}
                     </div>
                     {brokerOperationsPageCount > 1 && (
                       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-100 pt-4 dark:border-white/[0.06]">
-                        <span className="text-xs text-zinc-500">{(currentBrokerOperationsPage - 1) * operationPageSize + 1}–{Math.min(currentBrokerOperationsPage * operationPageSize, brokerOperations.length)} из {brokerOperations.length}</span>
+                        <span className="text-xs text-zinc-500">{(currentBrokerOperationsPage - 1) * operationPageSize + 1}–{Math.min(currentBrokerOperationsPage * operationPageSize, filteredBrokerOperations.length)} из {filteredBrokerOperations.length}</span>
                         <div className="flex items-center gap-1">
                           {brokerOperationsPageWindowStart > 1 && <>
                             <button onClick={() => setBrokerOperationsPage(1)} disabled={currentBrokerOperationsPage === 1} aria-label="Первая страница" className="h-8 rounded-lg border border-zinc-200 px-2 text-xs disabled:opacity-40 dark:border-white/[0.08]">1</button>
@@ -2171,44 +2680,108 @@ function App() {
                 <h1 className="text-2xl font-semibold">Финансовый обзор</h1>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
-                <MetricCard label="Чистый капитал" helpText={"Все учитываемые активы и инвестиции.\nВычитаются долги и обязательства."} value={overviewMoney(overviewData.netWorth)} detail={`${overviewData.previousChange >= 0 ? "+" : ""}${overviewData.previousChange.toFixed(1)}% к прошлому месяцу\nАктивы: ${overviewMoney(overviewData.totalAssets)} · Долги: ${overviewMoney(overviewData.liabilities)}`} icon={<WalletCards size={18} />} tone={overviewData.netWorth >= 0 ? "positive" : "negative"} />
-                <MetricCard label="Ликвидные средства" helpText={"Сумма счетов с признаком «Ликвидные средства».\nИнвестиции сюда не включены."} value={overviewMoney(overviewData.liquidFunds)} icon={<WalletCards size={18} />} positive />
-                <MetricCard label="Ликвидные средства + инвестиции" helpText={"Ликвидные счета плюс стоимость\nинвестиционного портфеля."} value={overviewMoney(overviewData.liquidAndInvestments)} icon={<WalletCards size={18} />} positive />
-                <Card>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
+                <MetricCard
+                  label="Чистый капитал"
+                  helpText={"Все учитываемые активы и инвестиции.\nВычитаются долги и обязательства."}
+                  value={overviewMoney(overviewData.netWorth)}
+                  detailTone={overviewData.previousChange >= 0 ? "positive" : "negative"}
+                  detailValue={`${overviewData.previousChange >= 0 ? "+" : ""}${overviewData.previousChange.toFixed(1)}%`}
+                  detailText="к прошлому месяцу"
+                  detailRows={[
+                    { label: "Активы", value: overviewMoney(overviewData.totalAssets) },
+                    { label: "Долги", value: overviewMoney(overviewData.liabilities) },
+                  ]}
+                  icon={<WalletCards size={18} />}
+                  className="min-h-[190px]"
+                  tone={overviewData.netWorth >= 0 ? "positive" : "negative"}
+                  labelClassName="text-sm font-semibold text-[#202226] dark:text-zinc-50"
+                />
+                <div className="flex min-h-[190px] flex-col rounded-[18px] border border-[#eaecf0] bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,.02)] dark:border-white/[0.07] dark:bg-[#111114]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="text-sm font-semibold text-[#202226] dark:text-zinc-50">Ликвидные средства</span>
+                      <HelpTooltip label="Ликвидные средства" text={"Ликвидные счета и их сумма вместе\nс инвестиционным портфелем."} />
+                    </div>
+                    <WalletCards size={18} className="shrink-0 text-[#10a37f]" />
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    <div>
+                      <p className="text-xs text-zinc-500">Без инвестиций</p>
+                      <p className="whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight text-[#202226] dark:text-zinc-50">{overviewMoney(overviewData.liquidFunds)}</p>
+                    </div>
+                    <div className="border-t border-zinc-100 pt-2 dark:border-white/[0.06]">
+                      <p className="text-xs text-zinc-500">С инвестициями</p>
+                      <p className="whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight text-[#202226] dark:text-zinc-50">{overviewMoney(overviewData.liquidAndInvestments)}</p>
+                    </div>
+                    <div className="border-t border-zinc-100 pt-2 dark:border-white/[0.06]">
+                      <div className="flex items-center gap-1">
+                        <p className="text-xs text-zinc-500">Денежный поток</p>
+                        <HelpTooltip label="Денежный поток" text={`Доходы минус расходы.\nПериод: ${overviewData.selectedPeriodLabel}.`} />
+                      </div>
+                      <p className={`whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight ${overviewData.cashFlow >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{`${visibleMoneySign(overviewData.cashFlow > 0 ? "+" : "")}${overviewMoney(overviewData.cashFlow)}`}</p>
+                    </div>
+                  </div>
+                </div>
+                <Card className="min-h-[190px]">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-xs text-zinc-500">Итоги за {today.getFullYear()}</span>
-                      <HelpTooltip label="Итоги за год" text={`Доходы, расходы и разница между ними.\nС 1 января ${today.getFullYear()} года по текущую дату.`} />
+                      <span className="text-sm font-semibold text-[#202226] dark:text-zinc-50">За календарный год</span>
+                      <HelpTooltip label="За календарный год" text={`Доходы, расходы и разница между ними.\nС 1 января ${today.getFullYear()} года по текущую дату.`} />
                     </div>
-                    <ArrowLeftRight size={18} className="text-zinc-400" />
+                    <ArrowLeftRight size={18} className={overviewData.annualNet > 0 ? "text-emerald-500" : overviewData.annualNet < 0 ? "text-rose-500" : "text-zinc-400"} />
                   </div>
-                  <div className="mt-3 space-y-1.5 text-xs">
-                    <div className="flex justify-between gap-2"><span className="text-zinc-500">Доход</span><span className="font-medium text-emerald-500">{overviewMoney(overviewData.annualIncome)}</span></div>
-                    <div className="flex justify-between gap-2"><span className="text-zinc-500">Расход</span><span className="font-medium text-rose-500">{overviewMoney(overviewData.annualExpense)}</span></div>
-                    <div className="flex justify-between gap-2"><span className="text-zinc-500">Сальдо</span><span className={`font-medium ${overviewData.annualNet >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{visibleMoneySign(overviewData.annualNet > 0 ? "+" : "")}{overviewMoney(overviewData.annualNet)}</span></div>
+                  <div className="mt-3 space-y-1.5">
+                    <div><p className="text-xs text-zinc-500">Доход</p><p className="whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight text-[#202226] dark:text-zinc-50">{overviewMoney(overviewData.annualIncome)}</p></div>
+                    <div><p className="text-xs text-zinc-500">Расход</p><p className="whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight text-[#202226] dark:text-zinc-50">{overviewMoney(overviewData.annualExpense)}</p></div>
+                    <div><p className="text-xs text-zinc-500">Сальдо</p><p className={`whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight ${overviewData.annualNet >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{visibleMoneySign(overviewData.annualNet > 0 ? "+" : "")}{overviewMoney(overviewData.annualNet)}</p></div>
                   </div>
                 </Card>
-                <MetricCard label="Денежный поток" helpText={`Доходы минус расходы.\nПериод: ${overviewData.selectedPeriodLabel}.`} value={`${visibleMoneySign(overviewData.cashFlow > 0 ? "+" : "")}${overviewMoney(overviewData.cashFlow)}`} icon={<ArrowLeftRight size={18} />} tone={overviewData.cashFlow >= 0 ? "positive" : "negative"} />
-                <MetricCard label="Норма сбережений" helpText={`Доля дохода, оставшаяся после расходов.\nПериод: ${overviewData.selectedPeriodLabel}.`} value={`${overviewData.savingsRate.toFixed(1)}%`} icon={<TrendingUp size={18} />} tone={overviewData.savingsRate >= 0 ? "positive" : "negative"} />
+                <div className="min-h-[190px] rounded-[18px] border border-[#eaecf0] bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,.02)] dark:border-white/[0.07] dark:bg-[#111114]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="text-sm font-semibold text-[#202226] dark:text-zinc-50">Финансовая устойчивость</span>
+                      <HelpTooltip label="Финансовая устойчивость" text={`Норма сбережений: доля дохода, оставшаяся после расходов за текущий календарный месяц.\nИндекс подушки: на сколько месяцев хватит ликвидных средств при среднемесячных расходах за 6 полных месяцев.\nFIRE: чистый капитал ÷ (среднемесячные расходы за последние 12 месяцев × 300) × 100%.`} />
+                    </div>
+                    <TrendingUp size={18} className="shrink-0 text-[#10a37f]" />
+                  </div>
+                  <div className="mt-3 space-y-1.5">
+                    <div className="min-w-0">
+                      <p className="text-xs text-zinc-500">FIRE</p>
+                      <p className={`text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight ${overviewData.firePercent === null ? "break-words leading-5 text-zinc-400" : `whitespace-nowrap ${overviewData.firePercent >= 100 ? "text-emerald-500" : "text-rose-500"}`}`}>{overviewData.firePercent === null ? "Недостаточно данных" : `${overviewData.firePercent.toFixed(1)}%`}</p>
+                    </div>
+                    <div className="min-w-0 border-t border-zinc-100 pt-1.5 dark:border-white/[0.06]">
+                      <p className="text-xs text-zinc-500">Сбережения за месяц</p>
+                      <p className={`whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight ${overviewData.savingsRate >= 0 ? "text-emerald-500" : "text-rose-500"}`}>{overviewData.savingsRate.toFixed(1)}%</p>
+                    </div>
+                    <div className="min-w-0 border-t border-zinc-100 pt-1.5 dark:border-white/[0.06]">
+                      <p className="text-xs text-zinc-500">Подушка</p>
+                      <p className={`text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight ${overviewData.runway === null ? "break-words leading-5 text-zinc-400" : "whitespace-nowrap text-emerald-500"}`}>{overviewData.runway === null ? "Недостаточно данных" : `${overviewData.runway.toFixed(1)} мес.`}</p>
+                    </div>
+                  </div>
+                </div>
                 <MetricCard
                   label="Инвестиционный портфель"
                   helpText={"Текущая оценка инвестиционных активов.\nP&L показывает ожидаемую доходность."}
                   value={overviewMoney(overviewData.investmentValue)}
-                  detail={brokerPortfolio
-                    ? `P&L: ${visibleMoneySign(brokerPortfolio.total_yield_rub >= 0 ? "+" : "")}${overviewMoney(brokerPortfolio.total_yield_rub)}`
-                    : `P&L: ${visibleMoneySign(summary.portfolio_profit >= 0 ? "+" : "")}${overviewMoney(summary.portfolio_profit)}`}
-                  detailTone={(brokerPortfolio?.total_yield_rub ?? summary.portfolio_profit) >= 0 ? "positive" : "negative"}
+                  detailRows={[{
+                    label: "P&L",
+                    value: brokerPortfolio
+                      ? `${visibleMoneySign(brokerPortfolio.total_yield_rub >= 0 ? "+" : "")}${overviewMoney(brokerPortfolio.total_yield_rub)}`
+                      : `${visibleMoneySign(summary.portfolio_profit >= 0 ? "+" : "")}${overviewMoney(summary.portfolio_profit)}`,
+                    tone: (brokerPortfolio?.total_yield_rub ?? summary.portfolio_profit) >= 0 ? "positive" : "negative",
+                  }]}
                   icon={<BarChart3 size={18} />}
                   positive
+                  className="min-h-[190px]"
+                  labelClassName="text-sm font-semibold text-[#202226] dark:text-zinc-50"
                 />
-                <MetricCard label="Индекс финансовой подушки" helpText={"На сколько месяцев хватит ликвидных средств.\nРасчёт использует среднемесячные расходы за 6 полных месяцев."} value={overviewData.runway === null ? "Недостаточно данных" : `${overviewData.runway.toFixed(1)} мес.`} icon={<CalendarDays size={18} />} positive={overviewData.runway !== null} />
               </div>
 
               <div className="grid gap-4 xl:grid-cols-2">
                 <Card>
                   <div className="flex items-start justify-between">
-                    <CardHeader title="Доходы и расходы" subtitle={`По месяцам · ${overviewData.monthlyRangeLabel}`} helpText={"Сравнение доходов и расходов по месяцам.\nПоказаны последние 12 месяцев, включая текущий.\nПунктирные линии показывают линейный тренд."} />
+                    <CardHeader title="Доходы и расходы" subtitle={`Последние 12 месяцев · ${overviewData.monthlyRangeLabel}`} helpText={"Сравнение доходов и расходов по месяцам.\nПоказаны последние 12 месяцев, включая текущий.\nЛинии тренда рассчитываются по месяцам с операциями и появляются после 3 таких месяцев."} />
                     <button onClick={() => setActiveNav("Аналитика")} className="text-xs font-medium text-[#10a37f]">Аналитика</button>
                   </div>
                   <div className="mt-3 h-[220px]">
@@ -2220,15 +2793,17 @@ function App() {
                         <Tooltip content={<FinanceChartTooltip dark={dark} money={overviewMoney} />} cursor={{ fill: "rgba(127,127,127,.05)" }} />
                         <Bar dataKey="income" name="Доходы" fill="#10a37f" radius={[4, 4, 0, 0]} maxBarSize={24} />
                         <Bar dataKey="expense" name="Расходы" fill="#f43f5e" radius={[4, 4, 0, 0]} maxBarSize={24} />
-                        <Line dataKey="incomeTrend" name="Тренд доходов" type="linear" stroke="#10a37f" strokeDasharray="5 4" strokeWidth={2} dot={false} activeDot={false} />
-                        <Line dataKey="expenseTrend" name="Тренд расходов" type="linear" stroke="#f43f5e" strokeDasharray="5 4" strokeWidth={2} dot={false} activeDot={false} />
+                        <Line dataKey="incomeTrend" name="Тренд доходов" type="linear" stroke="#10a37f" strokeDasharray="5 4" strokeWidth={2} dot={false} activeDot={false} connectNulls={false} />
+                        <Line dataKey="expenseTrend" name="Тренд расходов" type="linear" stroke="#f43f5e" strokeDasharray="5 4" strokeWidth={2} dot={false} activeDot={false} connectNulls={false} />
                       </ComposedChart>
                     </ResponsiveContainer>
                   </div>
                   <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-zinc-500">
                     <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-[#10a37f]" />Доходы</span>
                     <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-rose-500" />Расходы</span>
-                    <span className="flex items-center gap-1.5"><span className="w-4 border-t border-dashed border-zinc-500" />Линии тренда</span>
+                    {overviewData.monthly.some((month) => month.incomeTrend !== null || month.expenseTrend !== null)
+                      ? <span className="flex items-center gap-1.5"><span className="w-4 border-t border-dashed border-zinc-500" />Линии тренда</span>
+                      : <span>Тренд появится после 3 месяцев с операциями</span>}
                   </div>
                 </Card>
 
@@ -2263,43 +2838,31 @@ function App() {
               </div>
 
               <div className="grid gap-4 xl:grid-cols-3">
-                <Card className="order-2">
+                <Card className="order-2 flex flex-col">
                   <div className="flex items-start justify-between">
-                    <CardHeader title="Расходы по категориям" subtitle={`Структура за ${overviewData.selectedPeriodLabel}`} helpText={"Распределение расходов по категориям\nза выбранный период.\nНажмите на сектор или категорию, чтобы открыть операции."} />
-                    <button onClick={() => setActiveNav("Операции")} className="text-xs font-medium text-[#10a37f]">Операции</button>
+                    <CardHeader title="Расходы по категориям" subtitle={`Топ-5 за ${currentMonthLabel}`} helpText={"Пять категорий с наибольшими расходами за текущий месяц.\nНажмите на столбец, чтобы открыть операции по категории."} />
+                    <button onClick={() => setActiveNav("Операции")} className="text-xs font-medium text-[#10a37f]">Операции →</button>
                   </div>
-                  <div className="relative mt-1 h-[252px]">
+                  <div className="mt-1 min-h-[252px] flex-1">
                     {overviewData.expenseCategories.length > 0 ? (
                       <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                          <Pie data={overviewData.expenseCategories} dataKey="value" nameKey="name" innerRadius={78} outerRadius={112} paddingAngle={2} onClick={(entry) => openExpenseCategory(String(entry?.name || ""))}>
-                            {overviewData.expenseCategories.map((entry) => <Cell key={entry.name} fill={entry.color} className="cursor-pointer outline-none" />)}
-                          </Pie>
-                          <Tooltip content={<FinanceChartTooltip dark={dark} money={overviewMoney} />} />
-                        </PieChart>
+                        <BarChart data={overviewData.expenseCategories} layout="vertical" margin={{ top: 8, right: 8, bottom: 0, left: 4 }} barCategoryGap={12}>
+                          <CartesianGrid vertical={false} stroke="rgba(127,127,127,.12)" />
+                          <XAxis type="number" axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 10 }} tickFormatter={(value) => overviewAxisValue(Number(value))} />
+                          <YAxis type="category" dataKey="name" width={104} axisLine={false} tickLine={false} tick={{ fill: "#9ca3af", fontSize: 10 }} tickFormatter={(value) => String(value).length > 15 ? `${String(value).slice(0, 14)}…` : String(value)} />
+                          <Tooltip content={<FinanceChartTooltip dark={dark} money={overviewMoney} />} cursor={{ fill: "rgba(127,127,127,.05)" }} />
+                          <Bar dataKey="value" name="Расходы" fill="#f43f5e" radius={[0, 4, 4, 0]} maxBarSize={30} className="cursor-pointer" onClick={(entry) => openExpenseCategory(String(entry?.name || ""))} />
+                        </BarChart>
                       </ResponsiveContainer>
                     ) : (
-                      <div className="grid h-full place-items-center text-sm text-zinc-400">Нет расходов за период</div>
+                      <div className="grid h-full place-items-center text-sm text-zinc-400">Нет расходов за этот месяц</div>
                     )}
-                    {overviewData.expenseCategories.length > 0 && <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-                      <span className="text-[10px] text-zinc-500">Расходы</span>
-                      <span className="mt-1 max-w-[150px] truncate text-center text-sm font-semibold">{overviewMoney(overviewData.expense)}</span>
-                    </div>}
-                  </div>
-                  <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-                    {overviewData.expenseCategories.map((entry) => (
-                      <button key={entry.name} onClick={() => openExpenseCategory(entry.name)} className="flex min-w-0 items-center gap-2 text-left text-xs" title="Показать операции этой категории">
-                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: entry.color }} />
-                        <span className="min-w-0 flex-1 truncate text-zinc-500">{entry.name}</span>
-                        <span className="shrink-0 font-medium">{overviewMoney(entry.value)}</span>
-                      </button>
-                    ))}
                   </div>
                 </Card>
 
                 <Card className="order-1">
                   <div className="flex items-start justify-between">
-                    <CardHeader title="Последние операции" subtitle={`До 7 последних · ${overviewData.selectedPeriodLabel}`} />
+                    <CardHeader title="Последние операции" subtitle="7 последних операций" />
                     <button onClick={() => setActiveNav("Операции")} className="shrink-0 text-xs font-medium text-[#10a37f]">Все операции →</button>
                   </div>
                   <div className="mt-2 divide-y divide-zinc-100 dark:divide-white/[0.06]">
@@ -2320,14 +2883,14 @@ function App() {
                         </span>
                       </div>;
                     })}
-                    {overviewData.recentTransactions.length === 0 && <p className="py-8 text-center text-xs text-zinc-500">Нет операций за период</p>}
+                    {overviewData.recentTransactions.length === 0 && <p className="py-8 text-center text-xs text-zinc-500">Нет операций</p>}
                   </div>
                 </Card>
 
                 <Card className="order-3">
                   <div className="flex items-start justify-between gap-2">
                     <CardHeader title="Последние операции по портфелю" subtitle="До 7 последних · за 30 дней" />
-                    <button onClick={() => setActiveNav("Инвестиции")} className="shrink-0 text-xs font-medium text-[#10a37f]">Портфель →</button>
+                    <button onClick={() => { setInvestmentPage("portfolio"); setActiveNav("Инвестиции"); }} className="shrink-0 text-xs font-medium text-[#10a37f]">Портфель →</button>
                   </div>
                   <div className="mt-2 divide-y divide-zinc-100 dark:divide-white/[0.06]">
                     {!brokerConfigured ? (
@@ -2376,7 +2939,7 @@ function App() {
                         min="0"
                         step="1000"
                         value={privacyMode ? "" : monthlyBudgetInput}
-                        placeholder={privacyMode ? "***" : "Среднее за 6 месяцев"}
+                        placeholder={privacyMode ? "••••" : "Среднее за 6 месяцев"}
                         disabled={privacyMode}
                         onChange={(event) => updateMonthlyBudget(event.target.value)}
                         className="mt-1 h-8 w-36 rounded-lg border border-zinc-200 bg-white px-2 text-xs text-zinc-900 outline-none focus:border-[#10a37f] disabled:opacity-70 dark:border-white/[0.08] dark:bg-[#18181b] dark:text-zinc-100"
@@ -2385,23 +2948,30 @@ function App() {
                   </div>
                   <div className="mt-3 h-[220px]">
                     {monthlyBudget !== null || overviewData.averageMonthlyExpense > 0 ? <ResponsiveContainer width="100%" height="100%">
-                      <LineChart data={overviewData.pace} margin={{ top: 6, right: 8, bottom: 0, left: -14 }}>
+                      <ComposedChart data={overviewData.pace} margin={{ top: 6, right: 8, bottom: 0, left: -14 }}>
+                        <defs>
+                          <linearGradient id="spendingPaceGradient" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%" stopColor={overviewData.paceAbovePlan ? "#f43f5e" : "#10a37f"} stopOpacity={0.28} />
+                            <stop offset="95%" stopColor={overviewData.paceAbovePlan ? "#f43f5e" : "#10a37f"} stopOpacity={0} />
+                          </linearGradient>
+                        </defs>
                         <CartesianGrid vertical={false} stroke="rgba(127,127,127,.12)" />
                         <XAxis dataKey="dayIndex" axisLine={false} tickLine={false} interval={dashboardPeriod === "year" ? 30 : 4} tickFormatter={(value) => overviewData.pace[Number(value) - 1]?.day ?? ""} tick={{ fill: "#9ca3af", fontSize: 10 }} />
                         <YAxis axisLine={false} tickLine={false} domain={[0, overviewData.paceYAxisMax]} ticks={overviewData.paceYAxisTicks} tick={{ fill: "#9ca3af", fontSize: 10 }} tickFormatter={(value) => overviewAxisValue(Number(value))} />
                         <Tooltip content={<FinanceChartTooltip dark={dark} money={overviewMoney} />} />
                         <Line dataKey="ideal" name="Равномерный темп" type="linear" stroke="#71717a" strokeDasharray="5 4" strokeWidth={2} dot={false} />
-                        <Line
+                        <Area
                           dataKey="actual"
                           name="Фактические расходы"
-                          type="linear"
-                          stroke={overviewData.paceOverBudget ? "#f43f5e" : "#10a37f"}
+                          type="monotone"
+                          stroke={overviewData.paceAbovePlan ? "#f43f5e" : "#10a37f"}
                           strokeWidth={2.5}
-                          dot={(props) => <circle cx={props.cx} cy={props.cy} r={props.payload?.isToday ? 4 : 0} fill={overviewData.paceOverBudget ? "#f43f5e" : "#10a37f"} stroke="#fff" strokeWidth={2} style={{ filter: `drop-shadow(0 0 4px ${overviewData.paceOverBudget ? "#f43f5e" : "#10a37f"})` }} />}
+                          fill="url(#spendingPaceGradient)"
+                          dot={(props) => <circle cx={props.cx} cy={props.cy} r={props.payload?.isToday ? 4 : 0} fill={overviewData.paceAbovePlan ? "#f43f5e" : "#10a37f"} stroke="#fff" strokeWidth={2} />}
                           activeDot={{ r: 4 }}
                         />
-                        {overviewData.paceTodayDayIndex !== null && <ReferenceLine x={overviewData.paceTodayDayIndex} stroke="#0ea5e9" strokeDasharray="4 3" strokeWidth={1.5} label={{ value: "Сегодня", fill: "#0ea5e9", position: "insideTopRight", fontSize: 10 }} />}
-                      </LineChart>
+                        {overviewData.paceTodayDayIndex !== null && <ReferenceLine x={overviewData.paceTodayDayIndex} stroke={overviewData.paceAbovePlan ? "#f43f5e" : "#10a37f"} strokeDasharray="4 3" strokeWidth={1.5} label={{ value: "Сегодня", fill: overviewData.paceAbovePlan ? "#f43f5e" : "#10a37f", position: "insideTopRight", fontSize: 10 }} />}
+                      </ComposedChart>
                     </ResponsiveContainer> : <div className="grid h-full place-items-center text-center text-xs text-zinc-500">Введите месячный лимит или дождитесь появления данных о расходах за предыдущие 6 месяцев.</div>}
                   </div>
                   {monthlyBudgetError && <p role="status" className="mt-2 text-[10px] text-rose-500">{monthlyBudgetError}</p>}
@@ -2409,50 +2979,81 @@ function App() {
                 </Card>
 
                 <Card>
-                  <div className="flex items-start justify-between gap-3">
-                    <CardHeader title="Календарь денежных потоков" subtitle={`${overviewData.selectedPeriodLabel} · интенсивность = расходы, точка = доход`} helpText={"Каждый квадрат — день выбранного периода.\nЦвет показывает сумму расходов, точка — наличие дохода."} />
-                    <span className="shrink-0 text-[10px] text-emerald-500">Без трат: {overviewData.noSpendDays} дн.</span>
-                  </div>
-                  {dashboardPeriod !== "year" && <div className="mt-4 grid grid-cols-7 gap-1 text-center text-[9px] text-zinc-500">
-                    {["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((day) => <span key={day}>{day}</span>)}
-                  </div>}
-                  <div className={`mt-2 ${dashboardPeriod === "year" ? "overflow-x-auto" : ""}`}>
-                    {dashboardPeriod === "year" && <div className="mb-1 grid grid-rows-7 gap-1 text-[8px] text-zinc-500" style={{ gridAutoFlow: "column", gridAutoColumns: "12px" }}>
-                      {["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((day) => <span key={day} className="h-3 leading-3">{day}</span>)}
-                    </div>}
-                    <div
-                      className={`grid gap-1 ${dashboardPeriod === "year" ? "grid-rows-7" : "grid-cols-7"}`}
-                      style={dashboardPeriod === "year"
-                        ? { gridAutoFlow: "column", gridAutoColumns: "12px", gridTemplateRows: "repeat(7, 12px)" }
-                        : { gridTemplateRows: `repeat(${overviewData.calendarWeekCount}, 32px)` }}
-                    >
-                      {overviewData.calendarDays.map((day) => {
-                        const intensity = overviewData.maximumDailyExpense > 0
-                          ? day.expense / overviewData.maximumDailyExpense
-                          : 0;
-                        const color = day.expense > 0
-                          ? `rgba(244, 63, 94, ${0.2 + intensity * 0.75})`
-                          : dark ? "rgba(255,255,255,.05)" : "rgba(24,24,27,.06)";
-                        const date = new Date(`${day.key}T00:00:00`).toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
-                        const title = `${date} · расходы: ${overviewMoney(day.expense)}${day.income ? " · есть поступления" : ""}`;
-                        return <div
-                          key={day.key}
-                          title={title}
-                          aria-label={title}
-                          className={`relative rounded-sm ${dashboardPeriod === "year" ? "h-3 w-3" : "flex items-center justify-center text-[10px]"} ${day.expense === 0 ? "text-zinc-500" : "text-white"}`}
-                          style={{
-                            backgroundColor: color,
-                            gridColumn: dashboardPeriod === "year" ? day.week + 1 : day.weekday + 1,
-                            gridRow: dashboardPeriod === "year" ? day.weekday + 1 : day.week + 1,
-                          }}
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <CardHeader title="Календарь денежных потоков" subtitle={`${overviewData.calendarLabel} · интенсивность = расходы, квадрат = доход`} helpText={"Каждый квадрат — день выбранного периода.\nГрадиент от зелёного через жёлтый к красному показывает рост расходов.\nБелый квадрат означает поступление."} />
+                    <div className="flex items-center gap-3">
+                      <label className="text-[10px] text-zinc-500">Период
+                        <select
+                          aria-label="Период календаря денежных потоков"
+                          value={calendarSelection}
+                          onChange={(event) => setCalendarSelection(event.target.value)}
+                          className="mt-1 block w-40 max-w-full rounded-lg border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-white/[0.08] dark:bg-[#18181b]"
                         >
-                          {dashboardPeriod !== "year" && day.day}
-                          {day.income && <span className={`absolute ${dashboardPeriod === "year" ? "right-[-1px] top-[-1px] h-1 w-1" : "right-0.5 top-0.5 h-1.5 w-1.5"} rounded-full bg-sky-400`} />}
-                        </div>;
-                      })}
+                          {overviewData.calendarMonthOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                          <option value="year">За календарный год {today.getFullYear()}</option>
+                        </select>
+                      </label>
+                      <span className="shrink-0 text-[10px] text-emerald-500">Без трат: {overviewData.noSpendDays} дн.</span>
                     </div>
                   </div>
-                  <div className="mt-3 flex items-center justify-end gap-1 text-[9px] text-zinc-500"><span>Меньше</span>{[0.15, 0.35, 0.6, 0.9].map((opacity) => <span key={opacity} className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: `rgba(244, 63, 94, ${opacity})` }} />)}<span>Больше</span><span className="ml-2 h-1.5 w-1.5 rounded-full bg-sky-400" />Доход</div>
+                  {overviewData.calendarIsYear ? (
+                    <div className="mt-4 grid grid-cols-[22px_minmax(0,1fr)] gap-2">
+                      <div className="grid grid-rows-7 content-start gap-1 text-[8px] text-zinc-500">
+                        {["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((day) => <span key={day} className="flex h-[7px] items-center leading-[7px]">{day}</span>)}
+                      </div>
+                      <div className="grid min-w-0 grid-rows-7 content-start gap-1" style={{ gridTemplateColumns: `repeat(${overviewData.calendarWeekCount}, minmax(0, 1fr))`, gridTemplateRows: "repeat(7, min-content)" }}>
+                        {overviewData.calendarDays.map((day) => {
+                          const dateValue = new Date(`${day.key}T00:00:00`);
+                          const date = dateValue.toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+                          const color = day.expense > 0
+                            ? spendingHeatmapColor(day.expense, overviewData.maximumDailyExpense)
+                            : dark ? "rgba(255,255,255,.05)" : "rgba(24,24,27,.06)";
+                          const title = `${date} · расходы: ${overviewMoney(day.expense)}${day.income ? " · есть поступления" : ""}`;
+                          return <TooltipPopup
+                            key={day.key}
+                            text={title}
+                            className="relative z-0 block aspect-square w-full rounded-sm outline-none hover:z-20 focus:z-20 focus-visible:ring-1 focus-visible:ring-[#10a37f]"
+                            style={{ backgroundColor: color, gridColumn: day.week + 1, gridRow: day.weekday + 1 }}
+                          >
+                            {day.income && <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-[1px] bg-white shadow-sm" />}
+                          </TooltipPopup>;
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="mt-4 grid grid-cols-7 gap-1 text-center text-[9px] text-zinc-500">
+                        {["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((day) => <span key={day}>{day}</span>)}
+                      </div>
+                      <div
+                        className="mt-2 grid grid-cols-7 gap-1"
+                        style={{ gridTemplateRows: `repeat(${overviewData.calendarWeekCount}, 32px)` }}
+                      >
+                      {overviewData.calendarDays.map((day) => {
+                        const dateValue = new Date(`${day.key}T00:00:00`);
+                        const date = dateValue.toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+                        const color = day.expense > 0
+                          ? spendingHeatmapColor(day.expense, overviewData.maximumDailyExpense)
+                          : dark ? "rgba(255,255,255,.05)" : "rgba(24,24,27,.06)";
+                        const title = `${date} · расходы: ${overviewMoney(day.expense)}${day.income ? " · есть поступления" : ""}`;
+                        return <TooltipPopup
+                          key={day.key}
+                          text={title}
+                          className="relative z-0 flex items-center justify-center rounded-sm text-[10px] text-white outline-none hover:z-20 focus:z-20 focus-visible:ring-1 focus-visible:ring-[#10a37f]"
+                          style={{
+                            backgroundColor: color,
+                            gridColumn: day.weekday + 1,
+                            gridRow: day.week + 1,
+                          }}
+                        >
+                          <span style={{ textShadow: "0 1px 2px rgba(0,0,0,.95), 0 0 3px rgba(0,0,0,.85)" }}>{day.day}</span>
+                          {day.income && <span className="absolute right-0.5 top-0.5 h-2.5 w-2.5 rounded-sm bg-white shadow-sm" />}
+                        </TooltipPopup>;
+                      })}
+                      </div>
+                    </>
+                  )}
+                  <div className="mt-3 flex items-center justify-end gap-1 text-[9px] text-zinc-500"><span>Меньше</span>{[0, 0.33, 0.66, 1].map((value) => <span key={value} className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: spendingHeatmapColor(value, 1) }} />)}<span>Больше</span><span className="ml-2 h-2 w-2 rounded-sm border border-zinc-300 bg-white dark:border-zinc-500" />Доход</div>
                 </Card>
               </div>
             </section>
@@ -2607,15 +3208,14 @@ function App() {
                   <label className="flex h-9 items-center gap-2 rounded-lg border border-zinc-200 px-3 dark:border-white/[0.08]"><Search size={14} className="text-zinc-400" /><input value={transactionSearch} onChange={(event) => setTransactionSearch(event.target.value)} placeholder="Поиск по операции, сумме..." className="min-w-0 flex-1 bg-transparent text-xs outline-none" /></label>
                   <select value={kindFilter} onChange={(event) => setKindFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все типы</option><option value="income">Доход</option><option value="expense">Расход</option><option value="transfer">Перевод</option></select>
                   <select value={accountFilter} onChange={(event) => setAccountFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все счета</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select>
-                  <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все категории</option><option value="__other__">Другие категории</option>{sortedCategories.map((category) => <option key={category.id} value={category.name}>{category.parent_id ? "— " : ""}{category.name}</option>)}</select>
+                  <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="h-9 rounded-lg border border-zinc-200 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#111114]"><option value="all">Все категории</option><option value="">Без категории</option>{operationCategoryOptions.map((category) => <option key={category.id} value={category.name}>{category.name}</option>)}</select>
                 </div>
               </Card>
               {selectedTransactions.length > 0 && (
                 <div className="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-violet-500/30 bg-[#17171b] px-3 py-2 text-white shadow-2xl md:left-[calc(50%+115px)]">
                   <span className="mr-1 text-xs">Выбрано: {selectedTransactions.length}</span>
-                  <button onClick={() => bulkTransactionAction("category")} className="rounded-lg border border-white/10 px-3 py-1.5 text-xs">Назначить категорию</button>
-                  <button onClick={() => bulkTransactionAction("account")} className="rounded-lg border border-white/10 px-3 py-1.5 text-xs">Перенести</button>
-                  <button onClick={() => bulkTransactionAction("delete")} className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs">Удалить</button>
+                  <button onClick={() => { setBulkCategoryInput(""); setBulkActionError(""); setBulkCategoryModalOpen(true); }} className="rounded-lg border border-white/10 px-3 py-1.5 text-xs">Назначить категорию</button>
+                  <button onClick={() => { setBulkActionError(""); setBulkDeleteModalOpen(true); }} className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs">Удалить</button>
                 </div>
               )}
               <Card>
@@ -2636,7 +3236,7 @@ function App() {
                           <button onClick={() => openTransactionEditor(transaction)} className={`grid h-10 w-10 place-items-center rounded-xl ${transaction.kind === "income" ? "bg-emerald-500/10 text-emerald-500" : transaction.kind === "transfer" ? "bg-zinc-500/10 text-zinc-500" : "bg-rose-500/10 text-rose-500"}`}>{transaction.kind === "income" ? <ArrowDownLeft size={18} /> : transaction.kind === "transfer" ? <ArrowLeftRight size={18} /> : <ArrowUpRight size={18} />}</button>
                           <button onClick={() => openTransactionEditor(transaction)} className="min-w-0 flex-1 text-left"><div className="truncate text-sm font-medium">{transaction.title}</div><div className="truncate text-xs text-zinc-500">{transaction.category || "Категория не назначена"} · {transaction.account_id == null ? "Счёт не указан" : accountNameById.get(transaction.account_id)}{transaction.comment ? ` · ${transaction.comment}` : ""}</div></button>
                           <div className={`text-sm font-semibold ${transaction.kind === "income" ? "text-emerald-500" : transaction.kind === "transfer" ? "text-zinc-500" : "text-zinc-950 dark:text-zinc-100"}`}>{visibleMoneySign(transaction.kind === "income" ? "+" : transaction.kind === "expense" ? "−" : "↔")}{formatMoney(Math.abs(transaction.amount))}</div>
-                          <button onClick={() => deleteTransaction(transaction)} className="text-zinc-400 hover:text-rose-500" aria-label="Удалить"><Trash2 size={15} /></button>
+                          <button onClick={() => { setTransactionDeleteError(""); setTransactionDeleteTarget(transaction); }} className="text-zinc-400 hover:text-rose-500" aria-label="Удалить"><Trash2 size={15} /></button>
                         </div>
                       ))}
                     </div>
@@ -2691,7 +3291,7 @@ function App() {
                     <div key={category.id} className={`flex items-center gap-3 rounded-lg border border-zinc-100 px-3 py-2 dark:border-white/[0.06] ${category.parent_id ? "ml-6" : ""}`}>
                       <span className="h-3 w-3 rounded-full" style={{ backgroundColor: category.color }} />
                       <span className="flex-1 text-sm">{category.name}</span>
-                      <button onClick={() => deleteCategory(category)} className="text-zinc-400 hover:text-rose-500"><Trash2 size={14} /></button>
+                      <button onClick={() => { setCategoryDeleteError(""); setCategoryDeleteTarget(category); }} className="text-zinc-400 hover:text-rose-500"><Trash2 size={14} /></button>
                     </div>
                   ))}
                   {categories.length === 0 && <p className="text-sm text-zinc-500">Категорий пока нет</p>}
@@ -2727,6 +3327,12 @@ function App() {
                   disabled={Boolean(editingTransaction && option.kind === "transfer")}
                   aria-pressed={transactionKind === option.kind}
                   onClick={() => {
+                    if (option.kind === "income" || option.kind === "expense") {
+                      const selectedCategory = categoryByName.get(transactionCategoryInput);
+                      if (selectedCategory && selectedCategory.kind !== "both" && selectedCategory.kind !== option.kind) {
+                        setTransactionCategoryInput("");
+                      }
+                    }
                     setTransactionKind(option.kind);
                     if (option.kind === "transfer") setTransferDebtType("none");
                   }}
@@ -2772,10 +3378,45 @@ function App() {
               <>
                 <div className="grid grid-cols-2 gap-3">
                   <label className="text-xs text-zinc-500">Счёт<select name="account_id" defaultValue={editingTransaction ? editingTransaction.account_id ?? "" : primaryAccount?.id ?? ""} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"><option value="">Не указан</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-                  <label className="text-xs text-zinc-500">Категория<input name="category" list="transaction-category-options" autoComplete="off" defaultValue={editingTransaction?.category || ""} placeholder="Начните вводить категорию" className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]" /><datalist id="transaction-category-options">{categorySuggestions.map((category) => <option key={category.id} value={category.name} />)}</datalist></label>
+                  <label className="text-xs text-zinc-500">Категория
+                    <select name="category" value={transactionCategoryInput} onChange={(event) => setTransactionCategoryInput(event.target.value)} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]">
+                      <option value="">Без категории</option>
+                      {editingTransaction && transactionCategoryInput && !categorySuggestions.some((category) => category.name === transactionCategoryInput) && <option value={transactionCategoryInput} disabled>{transactionCategoryInput} (уже назначена)</option>}
+                      {categorySuggestions.map((category) => <option key={category.id} value={category.name}>{category.name}</option>)}
+                    </select>
+                  </label>
                 </div>
                 <label className="block text-xs text-zinc-500">Комментарий или заметка<input name="comment" autoComplete="off" defaultValue={editingTransaction?.comment || ""} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]" /></label>
-                <label className="block text-xs text-zinc-500">Теги, через запятую<input name="tags" autoComplete="off" defaultValue={editingTransaction?.tags || ""} placeholder="#оплата, семья" className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]" /></label>
+                <label className="block text-xs text-zinc-500">Теги, через запятую<input name="tags" autoComplete="off" value={transactionTagsInput} onChange={(event) => setTransactionTagsInput(event.target.value)} placeholder="#оплата, семья" className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]" /></label>
+                {assignedTags.length > 0 && (
+                  <div className="-mt-2 flex flex-wrap gap-1.5" aria-label="Присвоенные теги">
+                    {assignedTags.map((tag, index) => (
+                      <button key={`${tag.toLocaleLowerCase("ru-RU")}-${index}`} type="button" onClick={() => {
+                        const tagKey = tag.toLocaleLowerCase("ru-RU");
+                        setTransactionTagsInput(transactionTagsInput.split(",")
+                          .map((item) => item.trim())
+                          .filter((item) => item && item.toLocaleLowerCase("ru-RU") !== tagKey)
+                          .join(", "));
+                      }} aria-label={`Удалить тег ${tag}`} title={`Удалить тег ${tag}`} className="inline-flex items-center gap-1 rounded-full bg-violet-500/10 px-2 py-1 text-[10px] text-violet-700 hover:bg-rose-500/10 hover:text-rose-600 dark:text-violet-300 dark:hover:text-rose-400">
+                        {tag}<X size={11} />
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {suggestedTags.length > 0 && (
+                  <div className="-mt-2 flex flex-wrap gap-1.5" aria-label="Ранее использованные теги">
+                    {suggestedTags.map((tag) => (
+                      <button key={tag.toLocaleLowerCase("ru-RU")} type="button" onClick={() => {
+                        const currentTags = transactionTagsInput.split(",").map((item) => item.trim()).filter(Boolean);
+                        if (!currentTags.some((item) => item.toLocaleLowerCase("ru-RU") === tag.toLocaleLowerCase("ru-RU"))) {
+                          setTransactionTagsInput([...currentTags, tag].join(", "));
+                        }
+                      }} className="rounded-full border border-zinc-200 px-2 py-1 text-[10px] text-zinc-500 hover:border-violet-500 hover:text-violet-600 dark:border-white/[0.09]">
+                        {tag}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </>
             )}
             {transactionSaveError && <p role="alert" className="text-sm text-rose-500">{transactionSaveError}</p>}
@@ -2806,7 +3447,13 @@ function App() {
               setCategoryParentId(parentId);
               const parent = categories.find((category) => String(category.id) === parentId);
               setCategoryColor(parent?.color || "#7c3aed");
+              setCategoryKind(parent?.kind || "expense");
             }} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"><option value="">Основная категория</option>{sortedCategories.filter((category) => !category.parent_id).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
+            <label className="block text-xs text-zinc-500">Тип категории<select name="kind" value={categoryKind} disabled={Boolean(categoryParentId)} onChange={(event) => {
+              const kind = event.target.value;
+              if (kind === "income" || kind === "expense" || kind === "both") setCategoryKind(kind);
+            }} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm disabled:opacity-60 dark:border-white/[0.09]"><option value="expense">Расход</option><option value="income">Доход</option><option value="both">Доходы и расходы</option></select></label>
+            {categoryParentId && <p className="-mt-2 text-xs text-zinc-500">Тип подкатегории наследуется от родительской категории.</p>}
             <div>
               <label htmlFor="category-color" className="text-xs text-zinc-500">Цвет{categoryParentId ? " (наследуется от родителя)" : ""}</label>
               <div className="mt-1.5 flex items-center gap-3">
@@ -2830,13 +3477,13 @@ function App() {
                   <div className="flex items-center gap-2">
                     <span className="h-3 w-3 rounded-full" style={{ backgroundColor: parent.color }} />
                     <span className="min-w-0 flex-1 truncate text-sm font-medium">{parent.name}</span>
-                    <button type="button" onClick={() => void deleteCategory(parent)} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${parent.name}`}><Trash2 size={14} /></button>
+                    <button type="button" onClick={() => { setCategoryDeleteError(""); setCategoryDeleteTarget(parent); }} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${parent.name}`}><Trash2 size={14} /></button>
                   </div>
                   {sortedCategories.filter((category) => category.parent_id === parent.id).map((child) => (
                     <div key={child.id} className="ml-5 mt-2 flex items-center gap-2">
                       <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: child.color }} />
                       <span className="min-w-0 flex-1 truncate text-sm text-zinc-500">{child.name}</span>
-                      <button type="button" onClick={() => void deleteCategory(child)} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${child.name}`}><Trash2 size={13} /></button>
+                      <button type="button" onClick={() => { setCategoryDeleteError(""); setCategoryDeleteTarget(child); }} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${child.name}`}><Trash2 size={13} /></button>
                     </div>
                   ))}
                 </div>
@@ -2845,7 +3492,7 @@ function App() {
                 <div key={category.id} className="flex items-center gap-2 rounded-lg border border-zinc-200 p-3 dark:border-white/[0.08]">
                   <span className="h-3 w-3 rounded-full" style={{ backgroundColor: category.color }} />
                   <span className="min-w-0 flex-1 truncate text-sm">{category.name}</span>
-                  <button type="button" onClick={() => void deleteCategory(category)} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${category.name}`}><Trash2 size={14} /></button>
+                  <button type="button" onClick={() => { setCategoryDeleteError(""); setCategoryDeleteTarget(category); }} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${category.name}`}><Trash2 size={14} /></button>
                 </div>
               ))}
               {categories.length === 0 && <p className="py-4 text-center text-sm text-zinc-500">Категорий пока нет</p>}
@@ -2854,15 +3501,74 @@ function App() {
         </Modal>
       )}
 
+      {transactionDeleteTarget && (
+        <Modal title="Удалить операцию?" close={() => setTransactionDeleteTarget(null)}>
+          <p className="text-sm">Удалить операцию «{transactionDeleteTarget.title}»?</p>
+          {transactionDeleteTarget.transfer_group_id && <p className="mt-2 text-xs text-zinc-500">Будут удалены обе стороны перевода.</p>}
+          {transactionDeleteError && <p role="alert" className="mt-3 text-sm text-rose-500">{transactionDeleteError}</p>}
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <button type="button" onClick={() => setTransactionDeleteTarget(null)} disabled={transactionDeleteSaving} className="h-10 rounded-lg border border-zinc-200 text-sm disabled:opacity-50 dark:border-white/[0.09]">Отмена</button>
+            <button type="button" onClick={() => { if (transactionDeleteTarget) void deleteTransaction(transactionDeleteTarget); }} disabled={transactionDeleteSaving} className="h-10 rounded-lg bg-rose-600 text-sm font-medium text-white disabled:opacity-50">{transactionDeleteSaving ? "Удаление..." : "Удалить"}</button>
+          </div>
+        </Modal>
+      )}
+
+      {bulkCategoryModalOpen && (
+        <Modal title="Изменить категорию выбранных операций" close={() => setBulkCategoryModalOpen(false)}>
+          <p className="text-sm text-zinc-500">Операций выбрано: {selectedTransactions.length}</p>
+          <label className="mt-4 block text-xs text-zinc-500">Новая категория
+            <select value={bulkCategoryInput} onChange={(event) => setBulkCategoryInput(event.target.value)} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]">
+              <option value="">Выберите категорию</option>
+              {bulkCategoryOptions.map((category) => <option key={category.id} value={category.name}>{category.name}</option>)}
+            </select>
+          </label>
+          {bulkActionError && <p role="alert" className="mt-3 text-sm text-rose-500">{bulkActionError}</p>}
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <button type="button" onClick={() => setBulkCategoryModalOpen(false)} disabled={bulkActionSaving} className="h-10 rounded-lg border border-zinc-200 text-sm disabled:opacity-50 dark:border-white/[0.09]">Отмена</button>
+            <button type="button" onClick={() => void bulkTransactionAction("category")} disabled={bulkActionSaving} className="h-10 rounded-lg bg-violet-600 text-sm font-medium text-white disabled:opacity-50">{bulkActionSaving ? "Сохранение..." : "Применить"}</button>
+          </div>
+        </Modal>
+      )}
+
+      {bulkDeleteModalOpen && (
+        <Modal title="Удалить выбранные операции?" close={() => setBulkDeleteModalOpen(false)}>
+          <p className="text-sm">Будут удалены выбранные операции: {selectedTransactions.length}.</p>
+          <p className="mt-2 text-xs text-zinc-500">Если выбран перевод, удалятся обе его стороны.</p>
+          {bulkActionError && <p role="alert" className="mt-3 text-sm text-rose-500">{bulkActionError}</p>}
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <button type="button" onClick={() => setBulkDeleteModalOpen(false)} disabled={bulkActionSaving} className="h-10 rounded-lg border border-zinc-200 text-sm disabled:opacity-50 dark:border-white/[0.09]">Отмена</button>
+            <button type="button" onClick={() => void bulkTransactionAction("delete")} disabled={bulkActionSaving} className="h-10 rounded-lg bg-rose-600 text-sm font-medium text-white disabled:opacity-50">{bulkActionSaving ? "Удаление..." : "Удалить"}</button>
+          </div>
+        </Modal>
+      )}
+
+      {categoryDeleteTarget && (
+        <Modal title={`Удалить категорию «${categoryDeleteTarget.name}»?`} close={() => setCategoryDeleteTarget(null)}>
+          {categoryDeleteCount > 0
+            ? <p className="text-sm">В этой категории {categoryDeleteCount} операций. Они будут перенесены в «Без категории».</p>
+            : <p className="text-sm">Операций в этой категории нет.</p>}
+          <p className="mt-2 text-xs text-zinc-500">Данные операций сохранятся. Подкатегории останутся и будут перенесены на уровень выше.</p>
+          {categoryDeleteError && <p role="alert" className="mt-3 text-sm text-rose-500">{categoryDeleteError}</p>}
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <button type="button" onClick={() => setCategoryDeleteTarget(null)} disabled={categoryDeleting} className="h-10 rounded-lg border border-zinc-200 text-sm disabled:opacity-50 dark:border-white/[0.09]">Отмена</button>
+            <button type="button" onClick={() => { if (categoryDeleteTarget) void deleteCategory(categoryDeleteTarget); }} disabled={categoryDeleting} className="h-10 rounded-lg bg-rose-600 text-sm font-medium text-white disabled:opacity-50">{categoryDeleting ? "Удаление..." : categoryDeleteCount > 0 ? "Удалить и перенести" : "Удалить категорию"}</button>
+          </div>
+        </Modal>
+      )}
+
       {accountModalOpen && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4 backdrop-blur-sm" onMouseDown={(event) => event.target === event.currentTarget && setAccountModalOpen(false)}>
-          <form onSubmit={saveAccount} autoComplete="off" className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl dark:border-white/[0.08] dark:bg-[#121216]">
+          <form ref={accountFormRef} onSubmit={saveAccount} autoComplete="off" className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl dark:border-white/[0.08] dark:bg-[#121216]">
             <div className="mb-5 flex items-center justify-between"><h2 className="font-semibold">{editingAccount ? "Редактировать счёт" : "Новый счёт"}</h2><button type="button" onClick={() => setAccountModalOpen(false)} aria-label="Закрыть" className="text-zinc-500"><X size={18} /></button></div>
             <div className="space-y-4">
               <label className="block text-xs text-zinc-500">Название счета<input name="name" required autoComplete="off" defaultValue={editingAccount?.name} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm outline-none focus:border-violet-500 dark:border-white/[0.09]" /></label>
               <label className="block text-xs text-zinc-500">Банк или организация<input name="bank" autoComplete="off" placeholder="Введите название банка" defaultValue={editingAccount?.bank} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm outline-none focus:border-violet-500 dark:border-white/[0.09]" /></label>
               <div className="grid grid-cols-2 gap-3">
-                <label className="text-xs text-zinc-500">Вид счёта<select name="account_type" defaultValue={editingAccount?.account_type || "Карта"} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"><option value="Карта">Карта</option><option value="Накопительный счёт">Накопительный счёт</option><option value="Вклад">Вклад</option><option value="Кредитный счёт">Кредитный счёт</option><option value="Наличные">Наличные</option><option value="Займы">Займы</option>{editingAccount && !["Карта", "Накопительный счёт", "Вклад", "Кредитный счёт", "Наличные", "Займы"].includes(editingAccount.account_type) && <option value={editingAccount.account_type}>{editingAccount.account_type}</option>}</select></label>
+                <label className="text-xs text-zinc-500">Вид счёта<select name="account_type" value={accountType} onChange={(event) => {
+                  const nextType = event.target.value;
+                  setAccountType(nextType);
+                  setAccountLiquid(isLiquidAccountType(nextType));
+                }} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"><option value="Карта">Карта</option><option value="Накопительный счёт">Накопительный счёт</option><option value="Вклад">Вклад</option><option value="Кредитный счёт">Кредитный счёт</option><option value="Наличные">Наличные</option>{editingAccount && editingAccount.account_type !== "Займы" && !["Карта", "Накопительный счёт", "Вклад", "Кредитный счёт", "Наличные"].includes(editingAccount.account_type) && <option value={editingAccount.account_type}>{editingAccount.account_type}</option>}</select></label>
                 <label className="text-xs text-zinc-500">Валюта<select name="currency" defaultValue={editingAccount?.currency || "RUB"} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"><option value="RUB">Рубль (RUB)</option><option value="USD">Доллар (USD)</option><option value="EUR">Евро (EUR)</option><option value="CNY">Юань (CNY)</option></select></label>
               </div>
               <div className="grid grid-cols-2 gap-3">
@@ -2880,7 +3586,14 @@ function App() {
                 </div>
               </div>
               <label className="flex items-center gap-2 text-sm"><input name="include_in_total" type="checkbox" className="accent-violet-600" defaultChecked={editingAccount ? editingAccount.include_in_total : true} />Учитывать в общем балансе</label>
-              <label className="flex items-center gap-2 text-sm"><input name="is_liquid" type="checkbox" className="accent-violet-600" defaultChecked={editingAccount?.is_liquid || false} />Ликвидный счёт</label>
+              <label className="flex items-center gap-2 text-sm"><input name="is_liquid" type="checkbox" checked={accountLiquid} onChange={(event) => setAccountLiquid(event.target.checked)} className="accent-violet-600" />Ликвидный счёт</label>
+              {isInterestBearingAccount(accountType) && (
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="text-xs text-zinc-500">Процентная ставка, %<input name="interest_rate" type="number" min="0" max="1000" step="0.01" defaultValue={editingAccount?.interest_rate ?? ""} placeholder="Необязательно" className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]" /></label>
+                  {isSavingsAccount(accountType) && <label className="text-xs text-zinc-500">Начисление процентов<select name="interest_basis" defaultValue={editingAccount?.interest_basis || "daily"} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"><option value="daily">На ежедневный остаток</option><option value="minimum">На минимальный остаток</option></select></label>}
+                  {isCreditAccount(accountType) && <label className="text-xs text-zinc-500">Размер кредита<input name="credit_amount" type="number" min="0" step="0.01" defaultValue={editingAccount?.credit_amount ?? ""} placeholder="Необязательно" className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]" /></label>}
+                </div>
+              )}
               <label className="flex items-center gap-2 text-sm">
                 <input name="is_primary" type="checkbox" className="accent-violet-600" defaultChecked={editingAccount?.is_primary || false} disabled={Boolean(primaryAccount && primaryAccount.id !== editingAccount?.id)} />
                 Это основной счёт
@@ -2892,6 +3605,23 @@ function App() {
             <button type="submit" disabled={accountSaving} className="mt-5 h-10 w-full rounded-lg bg-violet-600 text-sm font-medium text-white hover:bg-violet-500 disabled:cursor-wait disabled:opacity-60">{accountSaving ? "Сохранение..." : editingAccount ? "Сохранить" : "Добавить счёт"}</button>
           </form>
         </div>
+      )}
+
+      {accountAdjustmentPrompt && (
+        <Modal title="Создать операцию корректировки?" close={() => {
+          accountAdjustmentDecision.current = null;
+          setAccountAdjustmentPrompt(null);
+        }}>
+          <p className="text-sm leading-6 text-zinc-600 dark:text-zinc-300">
+            Баланс изменится на <span className={accountAdjustmentPrompt.difference < 0 ? "font-semibold text-rose-500" : "font-semibold text-emerald-500"}>
+              {formatMoney(accountAdjustmentPrompt.difference, accountAdjustmentPrompt.currency)}
+            </span>. Создать связанную операцию? Её категорию можно будет выбрать из ваших категорий и отредактировать в стандартной форме.
+          </p>
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <button type="button" onClick={() => resolveAccountAdjustment(false)} className="h-10 rounded-lg border border-zinc-200 text-sm dark:border-white/[0.09]">Без операции</button>
+            <button type="button" onClick={() => resolveAccountAdjustment(true)} className="h-10 rounded-lg bg-violet-600 text-sm font-medium text-white hover:bg-violet-500">Создать и сохранить</button>
+          </div>
+        </Modal>
       )}
 
       {transferModalOpen && (
@@ -2920,9 +3650,21 @@ function App() {
           <aside className="absolute right-0 top-0 h-full w-full max-w-lg overflow-y-auto border-l border-zinc-200 bg-white p-5 shadow-2xl dark:border-white/[0.08] dark:bg-[#111114]">
             <div className="flex items-start justify-between"><div><div className="flex items-center gap-2"><h2 className="text-lg font-semibold">{selectedAccount.name}</h2>{selectedAccount.is_primary && <span className="rounded-full bg-amber-500/10 px-2 py-1 text-[10px] text-amber-600 dark:text-amber-400">Основной</span>}</div><p className="mt-1 text-xs text-zinc-500">{selectedAccount.bank} · {selectedAccount.account_type}</p></div><button onClick={() => setSelectedAccount(null)} className="text-zinc-500"><X size={18} /></button></div>
             <div className="mt-6">
-              <p className="text-xs text-zinc-500">Текущий баланс</p><p className="mt-1 text-3xl font-semibold">{formatMoney(selectedAccount.balance, selectedAccount.currency)}</p>
+              <p className="text-xs text-zinc-500">Текущий баланс</p><p className={`mt-1 text-3xl font-semibold ${selectedAccount.balance < 0 ? "text-rose-500" : "text-emerald-500"}`}>{formatMoney(selectedAccount.balance, selectedAccount.currency)}</p>
               <div className="mt-4 grid grid-cols-2 gap-3"><div className="rounded-xl bg-emerald-500/[0.07] p-3"><p className="text-xs text-zinc-500">Приход за текущий месяц</p><p className="mt-1 font-semibold text-emerald-500">{formatMoney(selectedAccountMonthTransactions.filter((t) => t.kind === "income").reduce((sum, t) => sum + Math.abs(t.amount), 0), selectedAccount.currency)}</p></div><div className="rounded-xl bg-rose-500/[0.07] p-3"><p className="text-xs text-zinc-500">Расход за текущий месяц</p><p className="mt-1 font-semibold text-rose-500">{formatMoney(selectedAccountMonthTransactions.filter((t) => t.kind === "expense").reduce((sum, t) => sum + Math.abs(t.amount), 0), selectedAccount.currency)}</p></div></div>
             </div>
+            {(selectedAccount.interest_rate !== null || isSavingsAccount(selectedAccount.account_type) || selectedAccount.credit_amount !== null) && (
+              <section className="mt-5 rounded-xl border border-zinc-200 p-4 dark:border-white/[0.08]">
+                <h3 className="mb-3 text-sm font-semibold">Параметры счёта</h3>
+                <dl className="space-y-2 text-xs">
+                  {selectedAccount.interest_rate !== null && <div className="flex justify-between gap-3"><dt className="text-zinc-500">Процентная ставка</dt><dd className="text-right font-medium">{selectedAccount.interest_rate}%</dd></div>}
+                  {isSavingsAccount(selectedAccount.account_type) && <div className="flex justify-between gap-3"><dt className="text-zinc-500">Начисление процентов</dt><dd className="text-right font-medium">{selectedAccount.interest_basis === "minimum" ? "На минимальный остаток" : "На ежедневный остаток"}</dd></div>}
+                  {isSavingsAccount(selectedAccount.account_type) && selectedAccount.interest_rate !== null && <div className="flex justify-between gap-3"><dt className="text-zinc-500">Оценка начислений в месяц</dt><dd className="text-right font-medium">~{formatMoney(selectedAccount.balance * selectedAccount.interest_rate / 1200, selectedAccount.currency)}</dd></div>}
+                  {selectedAccount.credit_amount !== null && <div className="flex justify-between gap-3"><dt className="text-zinc-500">Размер кредита</dt><dd className="text-right font-medium">{formatMoney(selectedAccount.credit_amount, selectedAccount.currency)}</dd></div>}
+                  {creditRepaymentLabel(selectedAccount) && <div className="flex justify-between gap-3"><dt className="text-zinc-500">Погашение</dt><dd className="text-right font-medium text-emerald-600 dark:text-emerald-400">{creditRepaymentLabel(selectedAccount)}</dd></div>}
+                </dl>
+              </section>
+            )}
             <section className="mt-6 rounded-2xl border border-zinc-200 p-4 dark:border-white/[0.08]">
               <div className="mb-1 flex items-center gap-1.5">
                 <h3 className="text-sm font-semibold">Баланс за последние 30 дней</h3>
@@ -2947,21 +3689,79 @@ function App() {
                 {statementImportsLoading && <p className="py-3 text-xs text-zinc-500">Загрузка списка импортов...</p>}
                 {!statementImportsLoading && statementImports.map((statement) => (
                   <div key={statement.id} className="flex items-center gap-3 py-3">
-                    <div className="min-w-0 flex-1"><p className="truncate text-sm">{statement.file_name}</p><p className="mt-1 text-xs text-zinc-500">{new Date(statement.imported_at).toLocaleString("ru-RU")} · добавлено {statement.created} из {statement.parsed}</p></div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm">{statement.file_name}</p>
+                      <p className="mt-1 text-xs text-zinc-500">
+                        {statement.period_start && statement.period_end
+                          ? `Период ${formatShortDate(statement.period_start)}–${formatShortDate(statement.period_end)} · `
+                          : ""}
+                        загружен {new Date(statement.imported_at).toLocaleDateString("ru-RU")} · распознано {statement.parsed}, добавлено {statement.created}
+                      </p>
+                    </div>
                     <button onClick={() => void deleteStatementImport(statement)} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-zinc-500 hover:bg-rose-500/10 hover:text-rose-500" aria-label={`Удалить импорт ${statement.file_name}`} title="Удалить импорт"><Trash2 size={15} /></button>
                   </div>
                 ))}
                 {!statementImportsLoading && statementImports.length === 0 && <p className="py-3 text-xs text-zinc-500">Выписки ещё не загружались</p>}
               </div>
             </section>
+            <section className="mt-6">
+              <div className="mb-2 flex items-center justify-between gap-3">
+                <h3 className="text-sm font-semibold">Последние операции</h3>
+                <button type="button" onClick={() => {
+                  setAccountFilter(String(selectedAccount.id));
+                  setPeriodPreset("all");
+                  setDateFrom("");
+                  setDateTo("");
+                  setKindFilter("all");
+                  setCategoryFilter("all");
+                  setTransactionSearch("");
+                  setSelectedTransactions([]);
+                  setOperationPage(1);
+                  setSelectedAccount(null);
+                  setActiveNav("Операции");
+                }} className="shrink-0 text-xs font-medium text-violet-600 hover:text-violet-500">
+                  Все операции по счёту →
+                </button>
+              </div>
+              {selectedAccountTransactions.length === 0
+                ? <p className="py-3 text-xs text-zinc-500">Операций по этому счёту пока нет</p>
+                : <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
+                  {selectedAccountTransactions.slice(0, 5).map((transaction) => (
+                    <div key={transaction.id} className="flex items-center justify-between gap-3 py-2.5">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm">{transaction.title}</p>
+                        <p className="mt-0.5 text-xs text-zinc-500">{formatShortDate(transaction.date)}{transaction.category ? ` · ${transaction.category}` : ""}</p>
+                      </div>
+                      <span className={`shrink-0 text-sm font-medium ${transaction.amount < 0 ? "text-rose-500" : "text-emerald-500"}`}>{formatMoney(transaction.amount, selectedAccount.currency)}</span>
+                    </div>
+                  ))}
+                </div>}
+            </section>
             <div className="mt-6"><h3 className="text-sm font-semibold">Заметки</h3><p className="mt-2 whitespace-pre-wrap text-sm text-zinc-500">{selectedAccount.notes || "Заметок нет"}</p></div>
             <div className="mt-6 flex flex-wrap gap-2">
               <button onClick={() => { setEditingAccount(selectedAccount); setAccountColor(selectedAccount.color || "#8b5cf6"); setAccountSaveError(""); setAccountModalOpen(true); }} className="h-9 rounded-lg border border-zinc-200 px-3 text-sm dark:border-white/[0.09]">Редактировать</button>
               <button onClick={() => toggleArchive(selectedAccount)} className="h-9 rounded-lg border border-zinc-200 px-3 text-sm dark:border-white/[0.09]">{selectedAccount.archived ? "Вернуть из архива" : "Архивировать"}</button>
-              <button onClick={() => deleteAccount(selectedAccount)} className="h-9 rounded-lg border border-rose-500/30 px-3 text-sm text-rose-500">Удалить</button>
+              <button onClick={() => { setAccountDeleteTarget(selectedAccount); setAccountDeleteError(""); }} className="h-9 rounded-lg border border-rose-500/30 px-3 text-sm text-rose-500">Удалить</button>
             </div>
           </aside>
         </div>
+      )}
+      {accountDeleteTarget && (
+        <Modal title="Удалить счёт?" close={() => {
+          if (!accountDeleting) {
+            setAccountDeleteTarget(null);
+            setAccountDeleteError("");
+          }
+        }}>
+          <p className="text-sm text-zinc-500">
+            Счёт «{accountDeleteTarget.name}», все привязанные к нему операции и импорты выписок будут удалены без возможности восстановления.
+          </p>
+          {accountDeleteError && <p role="alert" className="mt-3 text-sm text-rose-500">{accountDeleteError}</p>}
+          <div className="mt-5 flex justify-end gap-2">
+            <button type="button" disabled={accountDeleting} onClick={() => setAccountDeleteTarget(null)} className="h-9 rounded-lg border border-zinc-200 px-3 text-sm dark:border-white/[0.09]">Отмена</button>
+            <button type="button" disabled={accountDeleting} onClick={() => void deleteAccount(accountDeleteTarget)} className="h-9 rounded-lg bg-rose-600 px-3 text-sm font-medium text-white disabled:opacity-60">{accountDeleting ? "Удаление..." : "Удалить счёт"}</button>
+          </div>
+        </Modal>
       )}
     </div>
   );
@@ -3026,7 +3826,6 @@ function BalanceChart({ data, color, currency, dark }: { data: { date: string; b
             <title>{point.date}: {formatMoney(point.balance, currency)}</title>
           </circle>
         ))}
-        <text x={selectedPoint.x} y={Math.max(top + 13, selectedPoint.y - 12)} textAnchor={selectedIndex < 3 ? "start" : selectedIndex > points.length - 4 ? "end" : "middle"} fill={color} fontSize="11" fontWeight="600">{formatMoney(selectedPoint.balance, currency)}</text>
         {dateIndexes.map((index) => {
           const point = points[index];
           return <text key={point.date} x={point.x} y={bottom + 20} textAnchor={index === 0 ? "start" : index === data.length - 1 ? "end" : "middle"} fill={textColor} fontSize="10">{point.date}</text>;
@@ -3053,7 +3852,7 @@ function BalanceChart({ data, color, currency, dark }: { data: { date: string; b
             selectPointFromPointer(event);
           }}
           onPointerMove={(event) => {
-            if (event.buttons === 1) selectPointFromPointer(event);
+            selectPointFromPointer(event);
           }}
           onKeyDown={(event) => {
             if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
@@ -3072,9 +3871,9 @@ function BalanceChart({ data, color, currency, dark }: { data: { date: string; b
           }}
         />
       </svg>
-      <div className="flex items-center justify-between gap-3 text-xs text-zinc-500">
-        <span>{selectedPoint.date}</span>
-        <span className="font-semibold text-zinc-800 dark:text-zinc-100">{formatMoney(selectedPoint.balance, currency)}</span>
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-xs text-zinc-500">{selectedPoint.date}</span>
+        <span className="text-sm font-semibold">{formatMoney(selectedPoint.balance, currency)}</span>
       </div>
     </div>
   );
@@ -3092,78 +3891,9 @@ function Card({ children, className = "" }: { children: React.ReactNode; classNa
   return <div className={`rounded-[18px] border border-[#eaecf0] bg-white p-5 shadow-[0_1px_2px_rgba(16,24,40,.02)] dark:border-white/[0.07] dark:bg-[#111114] ${className}`}>{children}</div>;
 }
 
-function DashboardPeriodSelect({
-  value,
-  onChange,
-  options,
-}: {
-  value: string;
-  onChange: (value: "month" | "previous_month" | "year") => void;
-  options: { value: "month" | "previous_month" | "year"; label: string }[];
-}) {
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const selectedOption = options.find((option) => option.value === value);
-
-  useEffect(() => {
-    if (!open) return;
-    const closeOnOutsideClick = (event: PointerEvent) => {
-      if (event.target instanceof Node && !containerRef.current?.contains(event.target)) setOpen(false);
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("pointerdown", closeOnOutsideClick);
-    document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsideClick);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [open]);
-
-  return (
-    <div className="relative" ref={containerRef}>
-      <button
-        type="button"
-        aria-label="Период финансового обзора"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
-        className="flex h-9 max-w-[210px] items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-xs capitalize text-zinc-800 shadow-sm transition hover:border-zinc-300 dark:border-white/[0.08] dark:bg-[#111114] dark:text-zinc-100 dark:hover:border-white/[0.16]"
-      >
-        <span className="truncate">{selectedOption?.label}</span>
-        <ChevronDown size={14} className={`shrink-0 text-zinc-500 transition-transform ${open ? "rotate-180" : ""}`} />
-      </button>
-      {open && (
-        <div role="listbox" aria-label="Период финансового обзора" className="absolute right-0 top-full z-40 mt-1 min-w-full w-max overflow-hidden rounded-xl border border-zinc-200 bg-white p-1 shadow-xl dark:border-white/[0.09] dark:bg-[#18181b]">
-          {options.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              role="option"
-              aria-selected={value === option.value}
-              onClick={() => {
-                onChange(option.value);
-                setOpen(false);
-              }}
-              className={`block w-full rounded-lg px-3 py-2 text-left text-xs transition ${
-                value === option.value
-                  ? "bg-[#10a37f]/10 font-medium text-[#10a37f]"
-                  : "text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/[0.06]"
-              }`}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function HelpTooltip({ label, text }: { label: string; text: string }) {
   return (
-    <span className="group relative inline-flex shrink-0">
+    <TooltipPopup text={text} className="inline-flex shrink-0" tabIndex={-1}>
       <button
         type="button"
         aria-label={`Справка: ${label}`}
@@ -3171,9 +3901,61 @@ function HelpTooltip({ label, text }: { label: string; text: string }) {
       >
         <CircleHelp size={14} />
       </button>
-      <span role="tooltip" className="pointer-events-none absolute left-0 top-full z-50 hidden w-64 max-w-[calc(100vw-2rem)] whitespace-pre-line rounded-xl border border-zinc-200 bg-white px-3 py-2.5 text-xs font-normal leading-5 text-zinc-600 shadow-xl group-hover:block group-focus-within:block dark:border-white/[0.1] dark:bg-[#202024] dark:text-zinc-300">
-        {text}
-      </span>
+    </TooltipPopup>
+  );
+}
+
+function TooltipPopup({
+  text,
+  children,
+  className = "",
+  style,
+  tabIndex = 0,
+}: {
+  text: string;
+  children: React.ReactNode;
+  className?: string;
+  style?: React.CSSProperties;
+  tabIndex?: number;
+}) {
+  const anchorRef = useRef<HTMLSpanElement>(null);
+  const [position, setPosition] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
+  const showTooltip = () => {
+    const bounds = anchorRef.current?.getBoundingClientRect();
+    if (!bounds) return;
+    const width = Math.min(256, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(bounds.left, window.innerWidth - width - 8));
+    const top = Math.min(bounds.bottom + 6, Math.max(8, window.innerHeight - 160));
+    setPosition({ left, top, maxHeight: Math.max(80, window.innerHeight - top - 8) });
+  };
+  return (
+    <span
+      ref={anchorRef}
+      className={className}
+      style={style}
+      onMouseEnter={showTooltip}
+      onMouseLeave={() => setPosition(null)}
+      onFocus={showTooltip}
+      onBlur={() => setPosition(null)}
+      aria-label={text}
+      tabIndex={tabIndex}
+    >
+      {children}
+      {position && (
+        <span
+          role="tooltip"
+          style={{
+            position: "fixed",
+            left: position.left,
+            top: position.top,
+            width: "min(16rem, calc(100vw - 1rem))",
+            maxHeight: position.maxHeight,
+          }}
+          className="pointer-events-none z-[100] overflow-y-auto whitespace-pre-line rounded-xl border border-zinc-200 bg-white px-3 py-2.5 text-xs font-normal leading-5 text-zinc-600 shadow-xl dark:border-white/[0.1] dark:bg-[#202024] dark:text-zinc-300"
+        >
+          {text}
+        </span>
+      )}
     </span>
   );
 }
@@ -3182,7 +3964,7 @@ function CardHeader({ title, subtitle, helpText }: { title: string; subtitle: st
   return <div className="min-w-0"><div className="flex items-center gap-1.5"><h2 className="text-sm font-semibold">{title}</h2>{helpText && <HelpTooltip label={title} text={helpText} />}</div><p className="mt-1 text-xs text-zinc-500">{subtitle}</p></div>;
 }
 
-function MetricCard({ label, helpText, value, detail, detailTone, tone, featuredTone = "positive", icon, positive = false, featured = false }: { label: string; helpText?: string; value: string; detail?: string; detailTone?: "positive" | "negative"; tone?: "positive" | "negative"; featuredTone?: "positive" | "negative"; icon: React.ReactNode; positive?: boolean; featured?: boolean }) {
+function MetricCard({ label, helpText, value, detail, detailValue, detailText, detailTone, detailRows, tone, featuredTone = "positive", icon, positive = false, featured = false, className = "", labelClassName = "" }: { label: string; helpText?: string; value: string; detail?: string; detailValue?: string; detailText?: string; detailTone?: "positive" | "negative"; detailRows?: { label: string; value: string; tone?: "positive" | "negative" }[]; tone?: "positive" | "negative"; featuredTone?: "positive" | "negative"; icon: React.ReactNode; positive?: boolean; featured?: boolean; className?: string; labelClassName?: string }) {
   const iconTone = tone ?? (positive ? "positive" : "negative");
   const toneClass = (valueTone?: "positive" | "negative") => valueTone === "positive"
     ? "text-emerald-500"
@@ -3190,7 +3972,37 @@ function MetricCard({ label, helpText, value, detail, detailTone, tone, featured
   const featuredColor = featuredTone === "negative"
     ? "border-rose-500 bg-rose-500"
     : "border-[#10a37f] bg-[#10a37f]";
-  return <div className={`rounded-[18px] border p-4 shadow-[0_1px_2px_rgba(16,24,40,.02)] ${featured ? `${featuredColor} text-white` : "border-[#eaecf0] bg-white dark:border-white/[0.07] dark:bg-[#111114]"}`}><div className="flex items-center justify-between gap-2"><div className="flex min-w-0 items-center gap-1.5"><span className={`text-xs ${featured ? "text-white/75" : "text-zinc-500"}`}>{label}</span>{helpText && <HelpTooltip label={label} text={helpText} />}</div><div className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${featured ? "bg-white/15 text-white" : iconTone === "positive" ? "bg-[#10a37f]/10 text-[#10a37f]" : "bg-rose-500/10 text-rose-500 dark:bg-white/[0.05]"}`}>{icon}</div></div><div className={`mt-3 text-[22px] font-semibold tracking-tight ${featured ? "" : toneClass(tone)}`}>{value}</div>{detail && <div className={`mt-1 whitespace-pre-line text-[11px] ${featured ? "text-white/75" : toneClass(detailTone) || "text-zinc-500"}`}>{detail}</div>}</div>;
+  return (
+    <div className={`min-h-[148px] rounded-[18px] border p-4 shadow-[0_1px_2px_rgba(16,24,40,.02)] ${featured ? `${featuredColor} text-white` : "border-[#eaecf0] bg-white dark:border-white/[0.07] dark:bg-[#111114]"} ${className}`}>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={featured ? "text-xs text-white/75" : labelClassName || "text-xs text-zinc-500"}>{label}</span>
+          {helpText && <HelpTooltip label={label} text={helpText} />}
+        </div>
+        <div className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${featured ? "bg-white/15 text-white" : iconTone === "positive" ? "bg-[#10a37f]/10 text-[#10a37f]" : "bg-rose-500/10 text-rose-500 dark:bg-white/[0.05]"}`}>
+          {icon}
+        </div>
+      </div>
+      <div className={`mt-3 whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight ${featured ? "" : toneClass(tone)}`}>{value}</div>
+      {(detailValue || detailText) && (
+        <div className="mt-1 text-xs">
+          {detailValue && <span className={featured ? "text-white" : toneClass(detailTone)}>{detailValue}</span>}
+          {detailText && <span className={featured ? "text-white/75" : "text-zinc-500"}>{detailValue ? " " : ""}{detailText}</span>}
+        </div>
+      )}
+      {detail && <div className={`mt-1 whitespace-pre-line text-xs ${featured ? "text-white/75" : toneClass(detailTone) || "text-zinc-500"}`}>{detail}</div>}
+      {detailRows && (
+        <div className="mt-1.5 space-y-1.5">
+          {detailRows.map((row) => (
+            <div key={row.label} className="border-t border-zinc-100 pt-1.5 dark:border-white/[0.06]">
+              <p className={featured ? "text-xs text-white/70" : "text-xs text-zinc-500"}>{row.label}</p>
+              <p className={`whitespace-nowrap text-[clamp(1rem,1.4vw,1.5rem)] font-semibold tracking-tight ${featured ? "text-white" : toneClass(row.tone)}`}>{row.value}</p>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function FinanceChartTooltip({

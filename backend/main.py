@@ -69,6 +69,7 @@ class CategoryCreate(BaseModel):
     name: str
     parent_id: int | None = None
     color: str = "#7c3aed"
+    kind: Literal["income", "expense", "both"] = "expense"
 
 
 class AssetCreate(BaseModel):
@@ -93,6 +94,9 @@ class AccountCreate(BaseModel):
     is_primary: bool = False
     archived: bool = False
     notes: str = ""
+    interest_rate: float | None = Field(default=None, ge=0, le=1000)
+    interest_basis: Literal["daily", "minimum"] = "daily"
+    credit_amount: float | None = Field(default=None, ge=0)
 
 
 class AccountUpdate(BaseModel):
@@ -108,6 +112,10 @@ class AccountUpdate(BaseModel):
     is_primary: bool | None = None
     archived: bool | None = None
     notes: str | None = None
+    interest_rate: float | None = Field(default=None, ge=0, le=1000)
+    interest_basis: Literal["daily", "minimum"] | None = None
+    credit_amount: float | None = Field(default=None, ge=0)
+    create_adjustment: bool = False
 
 
 class AccountOrderUpdate(BaseModel):
@@ -159,6 +167,9 @@ class BackupAccount(BackupRow):
     archived: bool
     notes: str
     sort_order: int
+    interest_rate: float | None = None
+    interest_basis: Literal["daily", "minimum"] = "daily"
+    credit_amount: float | None = None
 
 
 class BackupCategory(BackupRow):
@@ -166,6 +177,7 @@ class BackupCategory(BackupRow):
     name: str
     parent_id: int | None
     color: str
+    kind: Literal["income", "expense", "both"] = "both"
 
 
 class BackupStatementImport(BackupRow):
@@ -178,6 +190,8 @@ class BackupStatementImport(BackupRow):
     skipped: int = Field(ge=0)
     previous_balance: float | None
     resulting_balance: float | None
+    period_start: datetime | None = None
+    period_end: datetime | None = None
 
 
 class BackupAsset(BackupRow):
@@ -396,9 +410,52 @@ def startup():
             "is_primary": "ALTER TABLE accounts ADD COLUMN is_primary BOOLEAN NOT NULL DEFAULT 0",
             "archived": "ALTER TABLE accounts ADD COLUMN archived BOOLEAN NOT NULL DEFAULT 0",
             "notes": "ALTER TABLE accounts ADD COLUMN notes VARCHAR NOT NULL DEFAULT ''",
+            "interest_rate": "ALTER TABLE accounts ADD COLUMN interest_rate FLOAT",
+            "interest_basis": "ALTER TABLE accounts ADD COLUMN interest_basis VARCHAR NOT NULL DEFAULT 'daily'",
+            "credit_amount": "ALTER TABLE accounts ADD COLUMN credit_amount FLOAT",
         }
         for column, statement in migrations.items():
             if column not in account_columns:
+                connection.execute(text(statement))
+        category_columns = {row[1] for row in connection.execute(text("PRAGMA table_info(categories)"))}
+        if "kind" not in category_columns:
+            connection.execute(text("ALTER TABLE categories ADD COLUMN kind VARCHAR NOT NULL DEFAULT 'both'"))
+            category_rows = connection.execute(text("SELECT id, name, parent_id FROM categories")).fetchall()
+            kinds_by_id: dict[int, str] = {}
+            children_by_parent: dict[int, list[int]] = {}
+            for category_id, name, parent_id in category_rows:
+                used_kinds = {
+                    row[0]
+                    for row in connection.execute(
+                        text("SELECT DISTINCT kind FROM transactions WHERE category = :name AND kind IN ('income', 'expense')"),
+                        {"name": name},
+                    ).fetchall()
+                }
+                kind = next(iter(used_kinds)) if len(used_kinds) == 1 else "both"
+                kinds_by_id[category_id] = kind
+                if parent_id is not None:
+                    children_by_parent.setdefault(parent_id, []).append(category_id)
+                if used_kinds:
+                    connection.execute(
+                        text("UPDATE categories SET kind = :kind WHERE id = :id"),
+                        {"kind": kind, "id": category_id},
+                    )
+            for parent_id, child_ids in children_by_parent.items():
+                if parent_id not in kinds_by_id:
+                    continue
+                child_kinds = {kinds_by_id[child_id] for child_id in child_ids}
+                if len(child_kinds) == 1 and child_kinds != {"both"} and kinds_by_id[parent_id] == "both":
+                    connection.execute(
+                        text("UPDATE categories SET kind = :kind WHERE id = :id"),
+                        {"kind": child_kinds.pop(), "id": parent_id},
+                    )
+        import_columns = {row[1] for row in connection.execute(text("PRAGMA table_info(bank_statement_imports)"))}
+        import_migrations = {
+            "period_start": "ALTER TABLE bank_statement_imports ADD COLUMN period_start DATETIME",
+            "period_end": "ALTER TABLE bank_statement_imports ADD COLUMN period_end DATETIME",
+        }
+        for column, statement in import_migrations.items():
+            if column not in import_columns:
                 connection.execute(text(statement))
         if "sort_order" not in account_columns:
             connection.execute(text("ALTER TABLE accounts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"))
@@ -418,6 +475,12 @@ def startup():
         for column, statement in transaction_migrations.items():
             if column not in transaction_columns:
                 connection.execute(text(statement))
+        connection.execute(text(
+            "UPDATE bank_statement_imports "
+            "SET period_start = (SELECT MIN(date) FROM transactions WHERE bank_import_id = bank_statement_imports.id), "
+            "period_end = (SELECT MAX(date) FROM transactions WHERE bank_import_id = bank_statement_imports.id) "
+            "WHERE period_start IS NULL OR period_end IS NULL"
+        ))
         connection.execute(text(
             "CREATE INDEX IF NOT EXISTS ix_transactions_transfer_group_id "
             "ON transactions (transfer_group_id)"
@@ -484,8 +547,34 @@ async def import_backup(
             db.query(model).delete(synchronize_session=False)
 
         data = backup.data
+        transaction_kinds_by_category: dict[str, set[str]] = {}
+        for transaction in data.transactions:
+            if transaction.kind in {"income", "expense"} and transaction.category:
+                transaction_kinds_by_category.setdefault(transaction.category, set()).add(transaction.kind)
+        category_rows = []
+        for category in data.categories:
+            row = category.model_dump()
+            if "kind" not in category.model_fields_set:
+                kinds = transaction_kinds_by_category.get(category.name, set())
+                row["kind"] = next(iter(kinds)) if len(kinds) == 1 else "both"
+            category_rows.append(row)
+        category_rows_by_id = {row["id"]: row for row in category_rows}
+        explicit_category_kinds = {
+            category.id for category in data.categories if "kind" in category.model_fields_set
+        }
+        children_by_parent: dict[int, list[dict]] = {}
+        for row in category_rows:
+            if row["parent_id"] is not None:
+                children_by_parent.setdefault(row["parent_id"], []).append(row)
+        for parent_id, children in children_by_parent.items():
+            parent = category_rows_by_id.get(parent_id)
+            if parent is None or parent_id in explicit_category_kinds or parent["name"] in transaction_kinds_by_category:
+                continue
+            child_kinds = {child["kind"] for child in children}
+            if len(child_kinds) == 1 and child_kinds != {"both"}:
+                parent["kind"] = child_kinds.pop()
         db.add_all([Account(**row.model_dump()) for row in data.accounts])
-        db.add_all([Category(**row.model_dump()) for row in data.categories])
+        db.add_all([Category(**row) for row in category_rows])
         db.add_all([BankStatementImport(**row.model_dump()) for row in data.bank_statement_imports])
         db.add_all([PortfolioAsset(**row.model_dump()) for row in data.portfolio_assets])
         db.add_all([Transaction(**row.model_dump()) for row in data.transactions])
@@ -581,6 +670,7 @@ def create_category(payload: CategoryCreate, db: Session = Depends(get_db)):
         if parent is None:
             raise HTTPException(status_code=404, detail="Parent category not found")
         category_data["color"] = parent.color
+        category_data["kind"] = parent.kind
     category = Category(**category_data)
     db.add(category)
     db.commit()
@@ -593,18 +683,75 @@ def delete_category(category_id: int, db: Session = Depends(get_db)):
     category = db.query(Category).filter(Category.id == category_id).first()
     if category is None:
         raise HTTPException(status_code=404, detail="Category not found")
+    reassigned = db.query(Transaction).filter(Transaction.category == category.name).update(
+        {Transaction.category: ""},
+        synchronize_session=False,
+    )
     db.query(Category).filter(Category.parent_id == category_id).update(
         {Category.parent_id: category.parent_id},
         synchronize_session=False,
     )
     db.delete(category)
     db.commit()
-    return {"deleted": True}
+    return {"deleted": True, "reassigned_transactions": reassigned}
+
+
+def effective_category_kind(db: Session, category: Category) -> str:
+    if category.kind != "both":
+        return category.kind
+
+    def observed_kind(name: str) -> str | None:
+        used_kinds = {
+            row[0]
+            for row in db.query(Transaction.kind)
+            .filter(Transaction.category == name, Transaction.kind.in_(["income", "expense"]))
+            .distinct()
+            .all()
+        }
+        return next(iter(used_kinds)) if len(used_kinds) == 1 else "both" if used_kinds else None
+
+    observed = observed_kind(category.name)
+    if observed is not None:
+        return observed
+
+    if category.parent_id is not None:
+        parent = db.query(Category).filter(Category.id == category.parent_id).first()
+        if parent is not None:
+            if parent.kind != "both":
+                return parent.kind
+            parent_observed = observed_kind(parent.name)
+            if parent_observed is not None:
+                return parent_observed
+
+        siblings = db.query(Category).filter(
+            Category.parent_id == category.parent_id,
+            Category.id != category.id,
+        ).all()
+        sibling_kinds = {
+            sibling_kind
+            for sibling in siblings
+            if (sibling_kind := sibling.kind if sibling.kind != "both" else observed_kind(sibling.name))
+            in {"income", "expense"}
+        }
+        if len(sibling_kinds) == 1:
+            return next(iter(sibling_kinds))
+    return "both"
+
+
+def validate_transaction_category(db: Session, category_name: str, kind: str) -> None:
+    if not category_name or kind not in {"income", "expense"}:
+        return
+    category_options = db.query(Category).filter(Category.name == category_name).all()
+    if category_options and not any(
+        effective_category_kind(db, category) in {kind, "both"} for category in category_options
+    ):
+        raise HTTPException(status_code=400, detail="Категория не подходит для выбранного типа операции")
 
 
 @app.post("/api/transactions", status_code=201)
 def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)):
     data = payload.model_dump()
+    validate_transaction_category(db, data["category"], data["kind"])
     account = None
     if data["account_id"] is not None:
         account = db.query(Account).filter(Account.id == data["account_id"]).first()
@@ -628,6 +775,10 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate, db: Sess
         raise HTTPException(status_code=400, detail="Перевод нельзя редактировать по одной записи")
     update_data = payload.model_dump(exclude_unset=True)
     apply_category_to_imports = update_data.pop("apply_category_to_imports", False)
+    new_category = update_data.get("category", transaction.category)
+    new_kind = update_data.get("kind", transaction.kind)
+    if new_category != transaction.category or new_kind != transaction.kind:
+        validate_transaction_category(db, new_category, new_kind)
     new_account_id = update_data.get("account_id", transaction.account_id)
     if new_account_id is not None and db.query(Account).filter(Account.id == new_account_id).first() is None:
         raise HTTPException(status_code=404, detail="Account not found")
@@ -663,6 +814,9 @@ def update_transaction(transaction_id: int, payload: TransactionUpdate, db: Sess
 @app.post("/api/transactions/bulk")
 def bulk_update_transactions(payload: TransactionBulkUpdate, db: Session = Depends(get_db)):
     transactions = db.query(Transaction).filter(Transaction.id.in_(payload.ids)).all()
+    if payload.category is not None:
+        for transaction in transactions:
+            validate_transaction_category(db, payload.category, transaction.kind)
     if payload.account_id is not None:
         new_account = db.query(Account).filter(Account.id == payload.account_id).first()
         if new_account is None:
@@ -853,10 +1007,28 @@ def update_account(account_id: int, payload: AccountUpdate, db: Session = Depend
             {Account.is_primary: False},
             synchronize_session=False,
         )
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    update_data = payload.model_dump(exclude_unset=True)
+    create_adjustment = update_data.pop("create_adjustment", False)
+    previous_balance = account.balance
+    for key, value in update_data.items():
         setattr(account, key, value)
+    adjustment = None
+    difference = account.balance - previous_balance
+    if create_adjustment and abs(difference) > 1e-9:
+        adjustment = Transaction(
+            title="Корректировка баланса",
+            category="",
+            amount=difference,
+            kind="income" if difference > 0 else "expense",
+            date=datetime.utcnow(),
+            account_id=account.id,
+        )
+        db.add(adjustment)
     db.commit()
     db.refresh(account)
+    if adjustment is not None:
+        db.refresh(adjustment)
+        return {"account": account, "transaction": adjustment}
     return account
 
 
@@ -940,17 +1112,22 @@ def reconcile_account(payload: ReconcileCreate, db: Session = Depends(get_db)):
     difference = payload.real_balance - account.balance
     account.balance = payload.real_balance
     if abs(difference) > 1e-9:
-        db.add(Transaction(
+        adjustment = Transaction(
             title="Корректировка баланса",
-            category="Сверка",
+            category="",
             amount=difference,
             kind="income" if difference > 0 else "expense",
             date=datetime.utcnow(),
             account_id=account.id,
-        ))
+        )
+        db.add(adjustment)
+    else:
+        adjustment = None
     db.commit()
     db.refresh(account)
-    return account
+    if adjustment is not None:
+        db.refresh(adjustment)
+    return {"account": account, "transaction": adjustment}
 
 
 @app.delete("/api/accounts/{account_id}", status_code=204)
@@ -960,13 +1137,14 @@ def delete_account(account_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Account not found")
     imports = db.query(BankStatementImport).filter(BankStatementImport.account_id == account.id).all()
     import_ids = [statement.id for statement in imports]
+    transactions_query = db.query(Transaction).filter(Transaction.account_id == account.id)
     if import_ids:
-        db.query(Transaction).filter(Transaction.bank_import_id.in_(import_ids)).update(
-            {Transaction.bank_import_id: None},
-            synchronize_session=False,
+        transactions_query = db.query(Transaction).filter(
+            (Transaction.account_id == account.id) | (Transaction.bank_import_id.in_(import_ids))
         )
-        for statement in imports:
-            db.delete(statement)
+    transactions_query.delete(synchronize_session=False)
+    for statement in imports:
+        db.delete(statement)
     db.delete(account)
     db.commit()
     return None
@@ -1053,6 +1231,8 @@ async def import_tbank_pdf(
         skipped=skipped,
         previous_balance=previous_balance if balance is not None else None,
         resulting_balance=balance,
+        period_start=min((item["date"] for item in operations), default=None),
+        period_end=max((item["date"] for item in operations), default=None),
     )
     db.add(statement)
     db.flush()

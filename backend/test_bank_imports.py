@@ -68,6 +68,8 @@ class BankStatementImportTests(unittest.TestCase):
             transaction = result["transactions"][0]
             self.assertEqual(transaction.account_id, account.id)
             self.assertEqual(transaction.bank_import_id, result["import"].id)
+            self.assertEqual(result["import"].period_start, datetime(2026, 1, 2))
+            self.assertEqual(result["import"].period_end, datetime(2026, 1, 2))
 
         self.assertEqual(
             [item.id for item in main.account_statement_imports(self.accounts[0].id, self.db)],
@@ -111,6 +113,9 @@ class BankStatementImportTests(unittest.TestCase):
                 account_columns = {
                     row[1] for row in connection.execute(text("PRAGMA table_info(accounts)"))
                 }
+                statement_columns = {
+                    row[1] for row in connection.execute(text("PRAGMA table_info(bank_statement_imports)"))
+                }
                 import_table = connection.execute(text(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bank_statement_imports'"
                 )).first()
@@ -125,6 +130,11 @@ class BankStatementImportTests(unittest.TestCase):
             self.assertIn("is_liquid", account_columns)
             self.assertIn("archived", account_columns)
             self.assertIn("sort_order", account_columns)
+            self.assertIn("interest_rate", account_columns)
+            self.assertIn("interest_basis", account_columns)
+            self.assertIn("credit_amount", account_columns)
+            self.assertIn("period_start", statement_columns)
+            self.assertIn("period_end", statement_columns)
             self.assertIsNotNone(import_table)
             self.assertEqual(migrated_transfers[0].kind, "transfer")
             self.assertEqual(migrated_transfers[1].kind, "expense")
@@ -151,6 +161,94 @@ class BankStatementImportTests(unittest.TestCase):
         self.db.refresh(primary)
         self.assertFalse(primary.is_primary)
         self.assertTrue(updated.is_primary)
+
+    def test_account_balance_adjustment_creates_editable_transaction_without_double_counting(self):
+        result = main.update_account(
+            self.accounts[0].id,
+            main.AccountUpdate(balance=1250, create_adjustment=True),
+            self.db,
+        )
+
+        self.assertEqual(result["account"].balance, 1250)
+        self.assertEqual(result["transaction"].amount, 250)
+        self.assertEqual(result["transaction"].account_id, self.accounts[0].id)
+        self.assertEqual(result["transaction"].kind, "income")
+        self.assertEqual(result["transaction"].category, "")
+
+    def test_savings_interest_settings_are_saved_on_account(self):
+        account = main.create_account(
+            main.AccountCreate(
+                name="Накопительный",
+                bank="",
+                account_type="Накопительный счёт",
+                interest_rate=18.5,
+                interest_basis="minimum",
+            ),
+            self.db,
+        )
+
+        self.assertEqual(account.interest_rate, 18.5)
+        self.assertEqual(account.interest_basis, "minimum")
+
+    def test_credit_amount_is_saved_on_account(self):
+        account = main.create_account(
+            main.AccountCreate(
+                name="Кредит",
+                bank="",
+                account_type="Кредитный счёт",
+                credit_amount=500000,
+            ),
+            self.db,
+        )
+
+        self.assertEqual(account.credit_amount, 500000)
+
+    def test_deleting_account_removes_its_transactions_and_statement_imports(self):
+        statement = main.BankStatementImport(
+            account_id=self.accounts[0].id,
+            file_name="statement.pdf",
+            parsed=1,
+            created=1,
+            skipped=0,
+        )
+        self.db.add(statement)
+        self.db.flush()
+        self.db.add_all([
+            Transaction(
+                title="Импортированная операция",
+                category="",
+                amount=-100,
+                kind="expense",
+                account_id=self.accounts[0].id,
+                bank_import_id=statement.id,
+            ),
+            Transaction(
+                title="Ручная операция",
+                category="",
+                amount=-50,
+                kind="expense",
+                account_id=self.accounts[0].id,
+            ),
+            Transaction(
+                title="Операция другого счёта",
+                category="",
+                amount=-25,
+                kind="expense",
+                account_id=self.accounts[1].id,
+            ),
+        ])
+        self.db.commit()
+
+        main.delete_account(self.accounts[0].id, self.db)
+
+        self.assertIsNone(self.db.query(Account).filter(Account.id == self.accounts[0].id).first())
+        self.assertEqual(
+            [transaction.title for transaction in self.db.query(Transaction).all()],
+            ["Операция другого счёта"],
+        )
+        self.assertIsNone(
+            self.db.query(main.BankStatementImport).filter(main.BankStatementImport.id == statement.id).first(),
+        )
 
     def test_account_reordering_is_saved_and_returned_in_order(self):
         result = main.reorder_accounts(
