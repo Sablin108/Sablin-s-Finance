@@ -1,0 +1,28 @@
+name: Backup to GitLab
+
+on:
+  push:
+    branches: ["*"]
+    tags: ["*"]
+  delete:
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push mirror to GitLab
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          HOST="gitlab.com"
+          REPO_URL="https://oauth2:${GITLAB_TOKEN}@${HOST}/Sablin108/sablin-s-finance.git"
+          git push --force --all "$REPO_URL"
+          git push --force --tags "$REPO_URL"
+
+
