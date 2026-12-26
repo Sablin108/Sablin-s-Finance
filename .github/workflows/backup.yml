@@ -1,1 +1,24 @@
+name: Backup to GitLab
+
+on:
+  push:
+    branches: ["*"]
+    tags: ["*"]
+  delete:
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push mirror to GitLab
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git push --mirror "https://oauth2:${GITLAB_TOKEN}@https://gitlab.com"
 
