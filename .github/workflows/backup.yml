@@ -20,6 +20,6 @@ jobs:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git push --mirror "https://oauth2:${GITLAB_TOKEN}@https://gitlab.com"
+          git push --mirror "https://oauth2:${GITLAB_TOKEN}@gitlab.com/Sablin108/sablin-s-finance"
 
 
