@@ -41,7 +41,13 @@ class FinanceBackupTests(unittest.TestCase):
             sort_order=0,
         )
         category = Category(name="Расходы", parent_id=None, color="#7c3aed")
-        self.db.add_all([account, category])
+        investment_category = Category(
+            name="Брокерский портфель",
+            parent_id=None,
+            color="#2563eb",
+            kind="investment",
+        )
+        self.db.add_all([account, category, investment_category])
         self.db.flush()
         statement = BankStatementImport(
             account_id=account.id,
@@ -101,6 +107,8 @@ class FinanceBackupTests(unittest.TestCase):
         self.assertEqual(restored_account.name, "Основной")
         self.assertTrue(restored_account.is_liquid)
         self.assertEqual(self.db.query(Transaction).one().title, "Покупка")
+        restored_categories = {category.name: category for category in self.db.query(Category).all()}
+        self.assertEqual(restored_categories["Брокерский портфель"].kind, "investment")
         self.assertEqual(self.db.query(BankStatementImport).one().file_name, "statement.pdf")
         self.assertEqual(self.db.query(PortfolioAsset).one().symbol, "TEST")
         self.assertEqual(self.db.query(BrokerCredential).one().encrypted_token, "local-encrypted-token")

@@ -69,7 +69,12 @@ class CategoryCreate(BaseModel):
     name: str
     parent_id: int | None = None
     color: str = "#7c3aed"
-    kind: Literal["income", "expense", "both"] = "expense"
+    kind: Literal["income", "expense", "investment", "both"] = "expense"
+
+
+class CategoryUpdate(BaseModel):
+    name: str | None = None
+    kind: Literal["income", "expense", "investment", "both"] | None = None
 
 
 class AssetCreate(BaseModel):
@@ -177,7 +182,7 @@ class BackupCategory(BackupRow):
     name: str
     parent_id: int | None
     color: str
-    kind: Literal["income", "expense", "both"] = "both"
+    kind: Literal["income", "expense", "investment", "both"] = "both"
 
 
 class BackupStatementImport(BackupRow):
@@ -665,6 +670,11 @@ def categories(db: Session = Depends(get_db)):
 @app.post("/api/categories", status_code=201)
 def create_category(payload: CategoryCreate, db: Session = Depends(get_db)):
     category_data = payload.model_dump()
+    category_data["name"] = payload.name.strip()
+    if not category_data["name"]:
+        raise HTTPException(status_code=400, detail="Название категории не может быть пустым")
+    if db.query(Category).filter(Category.name == category_data["name"]).first():
+        raise HTTPException(status_code=409, detail="Категория с таким названием уже существует")
     if payload.parent_id is not None:
         parent = db.query(Category).filter(Category.id == payload.parent_id).first()
         if parent is None:
@@ -673,6 +683,64 @@ def create_category(payload: CategoryCreate, db: Session = Depends(get_db)):
         category_data["kind"] = parent.kind
     category = Category(**category_data)
     db.add(category)
+    db.commit()
+    db.refresh(category)
+    return category
+
+
+@app.patch("/api/categories/{category_id}")
+def update_category(category_id: int, payload: CategoryUpdate, db: Session = Depends(get_db)):
+    category = db.query(Category).filter(Category.id == category_id).first()
+    if category is None:
+        raise HTTPException(status_code=404, detail="Category not found")
+
+    old_name = category.name
+    new_name = payload.name.strip() if payload.name is not None else old_name
+    if not new_name:
+        raise HTTPException(status_code=400, detail="Название категории не может быть пустым")
+    if new_name != old_name:
+        duplicate_name = db.query(Category).filter(Category.name == new_name).first()
+        if duplicate_name is not None:
+            raise HTTPException(status_code=409, detail="Категория с таким названием уже существует")
+        duplicate_old_name = db.query(Category).filter(
+            Category.name == old_name,
+            Category.id != category_id,
+        ).first()
+        if duplicate_old_name is not None:
+            raise HTTPException(status_code=409, detail="Нельзя переименовать категорию с неоднозначным названием")
+
+    parent = None
+    if category.parent_id is not None:
+        parent = db.query(Category).filter(Category.id == category.parent_id).first()
+        if parent is None:
+            raise HTTPException(status_code=409, detail="Parent category not found")
+    new_kind = parent.kind if parent is not None else payload.kind or category.kind
+
+    children = db.query(Category).filter(Category.parent_id == category_id).all() if parent is None else []
+    if new_kind != "both":
+        transaction_kind = "expense" if new_kind == "investment" else new_kind
+        category_names = [category.name, *(child.name for child in children)]
+        incompatible_transaction = db.query(Transaction).filter(
+            Transaction.category.in_(category_names),
+            Transaction.kind.in_(["income", "expense"]),
+            Transaction.kind != transaction_kind,
+        ).first()
+        if incompatible_transaction is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Сначала исправьте тип существующих операций в этой категории",
+            )
+
+    if new_name != old_name:
+        db.query(Transaction).filter(Transaction.category == old_name).update(
+            {Transaction.category: new_name},
+            synchronize_session=False,
+        )
+    category.name = new_name
+    category.kind = new_kind
+    if parent is None:
+        for child in children:
+            child.kind = new_kind
     db.commit()
     db.refresh(category)
     return category
@@ -731,7 +799,7 @@ def effective_category_kind(db: Session, category: Category) -> str:
             sibling_kind
             for sibling in siblings
             if (sibling_kind := sibling.kind if sibling.kind != "both" else observed_kind(sibling.name))
-            in {"income", "expense"}
+            in {"income", "expense", "investment"}
         }
         if len(sibling_kinds) == 1:
             return next(iter(sibling_kinds))
@@ -743,7 +811,9 @@ def validate_transaction_category(db: Session, category_name: str, kind: str) ->
         return
     category_options = db.query(Category).filter(Category.name == category_name).all()
     if category_options and not any(
-        effective_category_kind(db, category) in {kind, "both"} for category in category_options
+        effective_category_kind(db, category) in {kind, "both"}
+        or kind == "expense" and effective_category_kind(db, category) == "investment"
+        for category in category_options
     ):
         raise HTTPException(status_code=400, detail="Категория не подходит для выбранного типа операции")
 

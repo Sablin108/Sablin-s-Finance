@@ -105,7 +105,7 @@ type Category = {
   name: string;
   parent_id: number | null;
   color: string;
-  kind: "income" | "expense" | "both";
+  kind: "income" | "expense" | "investment" | "both";
 };
 
 type StatementImport = {
@@ -431,6 +431,7 @@ function App() {
     startDate: string;
     endDate: string;
     categoryNames?: string[];
+    expenseClass?: "mandatory" | "optional";
   } | null>(null);
   const [incomeSourceCategoryId, setIncomeSourceCategoryId] = useState<number | "all">("all");
   const [selectedExpenseParentId, setSelectedExpenseParentId] = useState<number | null>(null);
@@ -466,6 +467,11 @@ function App() {
   const [categoryParentId, setCategoryParentId] = useState("");
   const [categoryKind, setCategoryKind] = useState<Category["kind"]>("expense");
   const [categorySaveError, setCategorySaveError] = useState("");
+  const [editingCategory, setEditingCategory] = useState<Category | null>(null);
+  const [categoryEditName, setCategoryEditName] = useState("");
+  const [categoryEditKind, setCategoryEditKind] = useState<Category["kind"]>("expense");
+  const [categoryEditError, setCategoryEditError] = useState("");
+  const [categoryUpdating, setCategoryUpdating] = useState(false);
   const [categoryDeleteTarget, setCategoryDeleteTarget] = useState<Category | null>(null);
   const [categoryDeleteError, setCategoryDeleteError] = useState("");
   const [categoryDeleting, setCategoryDeleting] = useState(false);
@@ -549,11 +555,12 @@ function App() {
       ...categories.filter((category) => !orderedIds.has(category.id)).sort(compareByName),
     ];
   }, [categories]);
-  const categoryByName = useMemo(
-    () => new Map(categories.map((category) => [category.name, category])),
-    [categories],
-  );
-  const categoryKindByName = useMemo(() => {
+  const categoryKindById = useMemo(() => {
+    const categoriesByName = new Map<string, number>();
+    categories.forEach((category) => categoriesByName.set(
+      category.name,
+      (categoriesByName.get(category.name) || 0) + 1,
+    ));
     const kindsByName = new Map<string, Set<"income" | "expense">>();
     transactions.forEach((transaction) => {
       if ((transaction.kind !== "income" && transaction.kind !== "expense") || !transaction.category) return;
@@ -561,62 +568,70 @@ function App() {
       kinds.add(transaction.kind);
       kindsByName.set(transaction.category, kinds);
     });
-    const result = new Map<string, Category["kind"]>();
+    const result = new Map<number, Category["kind"]>();
     categories.forEach((category) => {
       const usedKinds = kindsByName.get(category.name);
-      const inferredKind = category.kind === "both" && usedKinds?.size === 1
+      const uniqueName = categoriesByName.get(category.name) === 1;
+      const inferredKind = category.kind === "both" && uniqueName && usedKinds?.size === 1
         ? usedKinds.values().next().value
         : category.kind;
-      result.set(category.name, inferredKind || category.kind);
+      result.set(category.id, inferredKind || category.kind);
     });
     categories.forEach((parent) => {
-      if (result.get(parent.name) !== "both" || kindsByName.has(parent.name)) return;
+      if (result.get(parent.id) !== "both"
+        || categoriesByName.get(parent.name) === 1 && kindsByName.has(parent.name)) return;
       const childKinds = new Set(categories
         .filter((category) => category.parent_id === parent.id)
-        .map((category) => result.get(category.name))
-        .filter((kind): kind is "income" | "expense" => kind === "income" || kind === "expense"));
-      if (childKinds.size === 1) result.set(parent.name, childKinds.values().next().value || "both");
+        .map((category) => result.get(category.id))
+        .filter((kind): kind is Exclude<Category["kind"], "both"> =>
+          kind === "income" || kind === "expense" || kind === "investment"));
+      if (childKinds.size === 1) result.set(parent.id, childKinds.values().next().value || "both");
     });
     categories.forEach((category) => {
-      if (result.get(category.name) !== "both" || kindsByName.has(category.name) || category.parent_id === null) return;
+      if (result.get(category.id) !== "both"
+        || categoriesByName.get(category.name) === 1 && kindsByName.has(category.name)
+        || category.parent_id === null) return;
       const parent = categories.find((item) => item.id === category.parent_id);
-      const parentKind = parent ? result.get(parent.name) : null;
-      if (parentKind === "income" || parentKind === "expense") {
-        result.set(category.name, parentKind);
+      const parentKind = parent ? result.get(parent.id) : null;
+      if (parentKind === "income" || parentKind === "expense" || parentKind === "investment") {
+        result.set(category.id, parentKind);
         return;
       }
       const siblingKinds = new Set(categories
         .filter((item) => item.parent_id === category.parent_id && item.id !== category.id)
-        .map((item) => result.get(item.name))
-        .filter((kind): kind is "income" | "expense" => kind === "income" || kind === "expense"));
-      if (siblingKinds.size === 1) result.set(category.name, siblingKinds.values().next().value || "both");
+        .map((item) => result.get(item.id))
+        .filter((kind): kind is Exclude<Category["kind"], "both"> =>
+          kind === "income" || kind === "expense" || kind === "investment"));
+      if (siblingKinds.size === 1) result.set(category.id, siblingKinds.values().next().value || "both");
     });
     return result;
   }, [categories, transactions]);
+  const effectiveCategoryKind = (category: Category) => categoryKindById.get(category.id) || category.kind;
+  const findCategoryForKind = (name: string, kind: "income" | "expense") =>
+    categories.find((category) => category.name === name && effectiveCategoryKind(category) === kind)
+    || (kind === "expense"
+      ? categories.find((category) => category.name === name && effectiveCategoryKind(category) === "investment")
+      : undefined)
+    || categories.find((category) => category.name === name && effectiveCategoryKind(category) === "both");
   const currentYearMonthlyBudgetPlan = useMemo(() => {
-    const investmentIds = new Set(categories.filter((category) => {
-      let current: Category | undefined = category;
-      while (current) {
-        if (/инвестиц|брокер|портфел/i.test(current.name)) return true;
-        current = current.parent_id === null ? undefined : categories.find((item) => item.id === current?.parent_id);
-      }
-      return false;
-    }).map((category) => category.id));
     const expenseCategories = categories.filter((category) =>
-      categoryKindByName.get(category.name) !== "income" && !investmentIds.has(category.id));
+      (categoryKindById.get(category.id) || category.kind) !== "income");
     const leaves = expenseCategories.filter((category) =>
       !expenseCategories.some((child) => child.parent_id === category.id));
     const yearPlans = budgetPlans[String(new Date().getFullYear())] || {};
-    return leaves.reduce((sum, category) => {
+    const monthlyPlan = leaves.reduce((sum, category) => {
       const plan = yearPlans[String(category.id)];
       return sum + (plan?.monthly || 0) + (plan?.reserveYear || 0) / 12;
     }, 0);
-  }, [budgetPlans, categories, categoryKindByName]);
+    return Math.round((monthlyPlan + Number.EPSILON) * 100) / 100;
+  }, [budgetPlans, categories, categoryKindById]);
   const operationCategoryOptions = sortedCategories.filter(
     (category) => !categories.some((child) => child.parent_id === category.id),
   );
   const categorySuggestions = operationCategoryOptions.filter(
-    (category) => categoryKindByName.get(category.name) === "both" || categoryKindByName.get(category.name) === transactionKind,
+    (category) => effectiveCategoryKind(category) === "both"
+      || effectiveCategoryKind(category) === transactionKind
+      || transactionKind === "expense" && effectiveCategoryKind(category) === "investment",
   );
   const usedTags = useMemo(() => {
     const seen = new Set<string>();
@@ -641,8 +656,9 @@ function App() {
     ? selectedTransactionKinds.values().next().value
     : null;
   const bulkCategoryOptions = operationCategoryOptions.filter((category) =>
-    categoryKindByName.get(category.name) === "both"
-    || categoryKindByName.get(category.name) === selectedTransactionKind,
+    effectiveCategoryKind(category) === "both"
+    || effectiveCategoryKind(category) === selectedTransactionKind
+    || selectedTransactionKind === "expense" && effectiveCategoryKind(category) === "investment",
   );
   const calculatedTransactionAmount = useMemo(
     () => evaluateAmountExpression(transactionAmountInput),
@@ -1691,6 +1707,59 @@ function App() {
     }
   }
 
+  function openCategoryEditor(category: Category) {
+    setEditingCategory(category);
+    setCategoryEditName(category.name);
+    setCategoryEditKind(effectiveCategoryKind(category));
+    setCategoryEditError("");
+  }
+
+  async function updateCategory(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editingCategory) return;
+    setCategoryEditError("");
+    setCategoryUpdating(true);
+    const oldName = editingCategory.name;
+    const newName = categoryEditName.trim();
+    try {
+      const response = await fetch(`/api/categories/${editingCategory.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: newName, kind: categoryEditKind }),
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => null) as { detail?: string } | null;
+        throw new Error(error?.detail || `Не удалось изменить категорию (ошибка ${response.status})`);
+      }
+      const saved = await response.json() as Category;
+      setCategories((current) => current.map((category) =>
+        category.id === saved.id
+          ? saved
+          : category.parent_id === saved.id
+            ? { ...category, kind: saved.kind }
+            : category,
+      ));
+      setTransactions((current) => current.map((transaction) =>
+        transaction.category === oldName ? { ...transaction, category: saved.name } : transaction,
+      ));
+      setCategoryFilter((current) => current === oldName ? saved.name : current);
+      setBulkCategoryInput((current) => current === oldName ? saved.name : current);
+      setTransactionCategoryInput((current) => current === oldName ? saved.name : current);
+      setEditingTransaction((current) => current?.category === oldName ? { ...current, category: saved.name } : current);
+      setPendingCategoryAssignment((current) => current?.category === oldName
+        ? { ...current, category: saved.name, payload: { ...current.payload, category: saved.name } }
+        : current);
+      setAnalyticsOperationFilter((current) => current?.categoryNames?.includes(oldName)
+        ? { ...current, categoryNames: current.categoryNames.map((name) => name === oldName ? saved.name : name) }
+        : current);
+      setEditingCategory(null);
+    } catch (error) {
+      setCategoryEditError(error instanceof Error ? error.message : "Не удалось изменить категорию");
+    } finally {
+      setCategoryUpdating(false);
+    }
+  }
+
   async function deleteCategory(category: Category) {
     setCategoryDeleteError("");
     setCategoryDeleting(true);
@@ -2424,16 +2493,16 @@ function App() {
   const isInvestmentCategory = (category: Category) => {
     let current: Category | undefined = category;
     while (current) {
-      if (/инвестиц|брокер|портфел/i.test(current.name)) return true;
+      if (effectiveCategoryKind(current) === "investment" || /инвестиц|брокер|портфел/i.test(current.name)) return true;
       current = current.parent_id === null ? undefined : categories.find((item) => item.id === current?.parent_id);
     }
     return false;
   };
   const investmentCategoryIds = new Set(categories.filter(isInvestmentCategory).map((category) => category.id));
   const expenseCategories = categories.filter((category) =>
-    categoryKindByName.get(category.name) !== "income" && !investmentCategoryIds.has(category.id));
+    effectiveCategoryKind(category) !== "income");
   const incomeCategories = categories.filter((category) =>
-    categoryKindByName.get(category.name) !== "expense" && !investmentCategoryIds.has(category.id));
+    effectiveCategoryKind(category) !== "expense" && !investmentCategoryIds.has(category.id));
   const investmentCategories = categories.filter((category) => investmentCategoryIds.has(category.id));
   const buildBudgetRows = (items: Category[]) => {
     const itemIds = new Set(items.map((category) => category.id));
@@ -2456,19 +2525,17 @@ function App() {
   const getBudgetPlan = (categoryId: number): BudgetCategoryPlan =>
     budgetPlans[String(budgetYear)]?.[String(categoryId)] || { monthly: 0, reserveYear: 0, mandatory: false, includeInIncomeTotal: true };
   const getRowCategoryIds = (category: Category, includeChildren = true) => {
-    const rowKind = investmentCategoryIds.has(category.id)
-      ? "investment"
-      : budgetTab === "income" ? "income" : "expense";
+    const rowCategories = budgetTab === "income"
+      ? incomeCategories
+      : budgetTab === "investment" ? investmentCategories : expenseCategories;
+    const rowCategoryIds = new Set(rowCategories.map((item) => item.id));
     const children = includeChildren
-      ? categories.filter((item) => item.parent_id === category.id && (
-        rowKind === "investment"
-          ? investmentCategoryIds.has(item.id)
-          : !investmentCategoryIds.has(item.id) && (rowKind === "income"
-            ? categoryKindByName.get(item.name) !== "expense"
-            : categoryKindByName.get(item.name) !== "income")
-      ))
+      ? categories.filter((item) => item.parent_id === category.id && rowCategoryIds.has(item.id))
       : [];
-    return [...children.map((item) => item.id), category.id];
+    return [
+      ...children.map((item) => item.id),
+      ...(rowCategoryIds.has(category.id) ? [category.id] : []),
+    ];
   };
   const getRowMonthlyActual = (category: Category, month: number, kind: "income" | "expense") => {
     const ids = new Set(getRowCategoryIds(category).map((id) => categories.find((item) => item.id === id)?.name));
@@ -2477,7 +2544,7 @@ function App() {
       .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
   };
   const expenseTransactions = budgetYearTransactions.filter((transaction) =>
-    transaction.kind === "expense" && !investmentCategories.some((category) => category.name === transaction.category));
+    transaction.kind === "expense");
   const incomeTransactions = budgetYearTransactions.filter((transaction) => transaction.kind === "income");
   const incomeLeafCategories = incomeCategories.filter((category) =>
     !incomeCategories.some((child) => child.parent_id === category.id));
@@ -2560,7 +2627,7 @@ function App() {
   );
   const expenseRootCategories = sortedCategories.filter((category) =>
     !category.parent_id
-    && categoryKindByName.get(category.name) !== "income"
+    && effectiveCategoryKind(category) !== "income"
     && !investmentCategoryIds.has(category.id)
   );
   const selectedExpenseParent = selectedExpenseParentId
@@ -2670,9 +2737,14 @@ function App() {
   const analyticsSavingsRate = analyticsPeriodIncome
     ? (analyticsPeriodIncome - analyticsPeriodExpense) / analyticsPeriodIncome * 100
     : null;
-  const analyticsActiveExpenseSteps = analyticsTimeline.filter((step) => step.expense > 0).length;
+  const analyticsActiveOperationSteps = new Set(analyticsPeriodTransactions
+    .filter((transaction) => transaction.kind !== "transfer")
+    .map((transaction) => new Date(transaction.date).getMonth())).size;
+  const analyticsAverageStepCount = analyticsPeriodMonth === "all"
+    ? Math.max(1, analyticsActiveOperationSteps)
+    : analyticsPeriodStepCount;
   const analyticsAverageExpense = analyticsPeriodExpense / (analyticsPeriodMonth === "all"
-    ? Math.max(1, analyticsActiveExpenseSteps)
+    ? analyticsAverageStepCount
     : analyticsPeriodStepCount);
   const expenseParentRows = expenseRootCategories.map((category) => {
     const names = expenseCategoryNamesFor(category);
@@ -2685,6 +2757,7 @@ function App() {
     return { id: category.id, name: category.name, value, previousValue, color: category.color, categoryNames: [...names] };
   }).filter((item) => item.value > 0 || analyticsCompare && item.previousValue > 0);
   const expenseParentTotal = expenseParentRows.reduce((sum, item) => sum + item.value, 0);
+  const expenseParentPreviousTotal = expenseParentRows.reduce((sum, item) => sum + item.previousValue, 0);
   const expenseSubcategoryRows = selectedExpenseParent
     ? expenseCategoryTreeFor(selectedExpenseParent)
       .map((category) => {
@@ -2698,6 +2771,7 @@ function App() {
       })
       .filter((item) => item.value > 0 || analyticsCompare && item.previousValue > 0)
     : [];
+  const expenseSubcategoryTotal = expenseSubcategoryRows.reduce((sum, item) => sum + item.value, 0);
   const selectedAnalyticsTrendCategory = categories.find((category) => category.id === analyticsTrendCategoryId
     && selectedExpenseParent
     && expenseCategoryTreeFor(selectedExpenseParent).some((item) => item.id === category.id))
@@ -2721,18 +2795,23 @@ function App() {
     };
   });
   const analyticsTrendTotal = analyticsTrendTimeline.reduce((sum, step) => sum + step.value, 0);
-  const analyticsTrendActiveSteps = analyticsTrendTimeline.filter((step) => step.value > 0).length;
-  const analyticsTrendAverage = analyticsTrendTotal / Math.max(1, analyticsTrendActiveSteps);
+  const analyticsTrendPreviousTotal = selectedAnalyticsTrendCategory
+    ? analyticsReferenceTransactions
+      .filter((transaction) => transaction.kind === "expense" && transaction.category === selectedAnalyticsTrendCategory.name)
+      .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0)
+    : 0;
+  const analyticsTrendAverage = analyticsTrendTotal / analyticsAverageStepCount;
+  const selectedIncomeSourceCategoryName = incomeSourceCategoryId === "all"
+    ? null
+    : incomeSourceCategories.find((category) => category.id === incomeSourceCategoryId)?.name || null;
   const incomeSourceTimeline = analyticsTimeline.map((step) => {
     const currentBucket = analyticsBucketTransactions(analyticsPeriodTransactions, analyticsYear, analyticsPeriodMonth, step.index);
     const previousBucket = step.index < analyticsPreviousStepCount
       ? analyticsBucketTransactions(analyticsReferenceTransactions, analyticsReferenceYear, analyticsReferenceMonth, step.index)
       : [];
-    const categoryName = incomeSourceCategoryId === "all"
-      ? null
-      : categories.find((category) => category.id === incomeSourceCategoryId)?.name || null;
     const isSourceIncome = (transaction: Transaction, year: number) =>
-      isIncludedIncome(transaction, year) && (!categoryName || transaction.category === categoryName);
+      isIncludedIncome(transaction, year)
+      && (!selectedIncomeSourceCategoryName || transaction.category === selectedIncomeSourceCategoryName);
     return {
       ...step,
       value: currentBucket.filter((transaction) => isSourceIncome(transaction, analyticsYear))
@@ -2742,8 +2821,11 @@ function App() {
     };
   });
   const incomeSourceTotal = incomeSourceTimeline.reduce((sum, item) => sum + item.value, 0);
-  const incomeSourceActiveSteps = incomeSourceTimeline.filter((item) => item.value > 0).length;
-  const incomeSourceAverage = incomeSourceTotal / Math.max(1, incomeSourceActiveSteps);
+  const incomeSourcePreviousTotal = analyticsReferenceTransactions
+    .filter((transaction) => isIncludedIncome(transaction, analyticsReferenceYear)
+      && (!selectedIncomeSourceCategoryName || transaction.category === selectedIncomeSourceCategoryName))
+    .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0);
+  const incomeSourceAverage = incomeSourceTotal / analyticsAverageStepCount;
   const analyticsPeakExpense = analyticsTimeline.reduce<(typeof analyticsTimeline)[number] | null>(
     (peak, step) => step.expense > (peak?.expense || 0) ? step : peak,
     null,
@@ -2757,8 +2839,9 @@ function App() {
     .reduce((sum, transaction) => sum + Math.abs(transaction.amount), 0) / Math.max(1, selectedYearActiveMonths);
   const fireTarget = averageMonthlyExpenses * 300;
   const firePercent = fireTarget > 0 ? currentNetCapital / fireTarget * 100 : null;
+  const todayKey = dateKey(today);
   const getCapitalAtDate = (targetDate: string) => {
-    const todayKey = dateKey(today);
+    if (targetDate > todayKey) return null;
     const laterTransactions = transactions.filter((transaction) => {
       const key = dateKey(new Date(transaction.date));
       return key > targetDate && key <= todayKey && transaction.kind !== "transfer";
@@ -2771,11 +2854,12 @@ function App() {
     const previousMonth = analyticsReferenceMonth === "all" ? index : Number(analyticsReferenceMonth);
     const previousDay = analyticsReferenceMonth === "all" ? 1 : index + 1;
     const previousDate = new Date(analyticsReferenceYear, previousMonth, previousDay);
+    const netCapital = getCapitalAtDate(step.endDate);
     return {
       ...step,
-      netCapital: getCapitalAtDate(step.endDate),
+      netCapital,
       previousNetCapital: index < analyticsPreviousStepCount ? getCapitalAtDate(dateKey(previousDate)) : 0,
-      fireProgress: fireTarget > 0 ? getCapitalAtDate(step.endDate) / fireTarget * 100 : 0,
+      fireProgress: netCapital === null || fireTarget <= 0 ? null : netCapital / fireTarget * 100,
     };
   });
   const analyticsOperationTransactions = analyticsOperationFilter
@@ -2784,7 +2868,10 @@ function App() {
       return transaction.kind === "expense"
         && key >= analyticsOperationFilter.startDate
         && key <= analyticsOperationFilter.endDate
-        && (!analyticsOperationFilter.categoryNames || analyticsOperationFilter.categoryNames.includes(transaction.category));
+        && (!analyticsOperationFilter.categoryNames || analyticsOperationFilter.categoryNames.includes(transaction.category))
+        && (!analyticsOperationFilter.expenseClass
+          || isMandatoryCategoryName(transaction.category, new Date(transaction.date).getFullYear())
+            === (analyticsOperationFilter.expenseClass === "mandatory"));
     }).sort((left, right) => new Date(right.date).getTime() - new Date(left.date).getTime())
     : [];
   const openAnalyticsOperations = (filter: {
@@ -2792,6 +2879,7 @@ function App() {
     startDate: string;
     endDate: string;
     categoryNames?: string[];
+    expenseClass?: "mandatory" | "optional";
   }) => setAnalyticsOperationFilter(filter);
   const visibleExpenseBudgetRows = expenseBudgetRows.filter(({ category, hasChildren }) => {
     if (budgetExpenseFilter === "all") return true;
@@ -2965,16 +3053,33 @@ function App() {
         <header className="sticky top-0 z-20 flex min-h-[72px] flex-wrap items-center justify-between gap-3 border-b border-[#eaecf0] bg-white/90 px-4 py-3 backdrop-blur-xl md:px-7 dark:border-white/[0.07] dark:bg-[#09090b]/85">
           <div className="text-sm font-medium">{titleMap[activeNav]}</div>
           <div className="flex flex-wrap items-center justify-end gap-2">
-            {activeNav === "Обзор" && (
-              <>
-                <div className="flex h-9 items-center rounded-lg border border-zinc-200 p-0.5 text-xs dark:border-white/[0.08]">
-                  <button onClick={() => setDisplayCurrency("RUB")} aria-pressed={displayCurrency === "RUB"} className={`h-8 rounded-md px-2 ${displayCurrency === "RUB" ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}>₽</button>
-                  <button onClick={() => setDisplayCurrency("USD")} disabled={usdRate === null} aria-pressed={displayCurrency === "USD"} title={usdRateError || (usdRate ? `Курс ЦБ РФ на ${usdRateDate}: 1 USD = ${formatMoney(usdRate)}` : "Загрузка курса ЦБ РФ")} className={`h-8 rounded-md px-2 disabled:cursor-not-allowed disabled:opacity-40 ${displayCurrency === "USD" ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}>$</button>
-                </div>
-                {displayCurrency === "USD" && usdRate !== null && <span className="hidden text-[10px] text-zinc-500 lg:inline" title={usdRateError}>ЦБ: {formatMoney(usdRate)} / $</span>}
-                {usdRateError && <span role="status" className="max-w-40 text-[10px] text-rose-500" title={usdRateError}>Курс ЦБ недоступен</span>}
-              </>
-            )}
+            <div role="group" aria-label="Валюта отображения" className="flex h-9 items-center rounded-lg border border-zinc-200 p-0.5 text-xs dark:border-white/[0.08]">
+              <button type="button" onClick={() => setDisplayCurrency("RUB")} aria-pressed={displayCurrency === "RUB"} aria-label="Показывать суммы в рублях" className={`h-8 rounded-md px-2 ${displayCurrency === "RUB" ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}>₽</button>
+              <span className="group relative">
+                <button
+                  type="button"
+                  onClick={() => setDisplayCurrency("USD")}
+                  disabled={usdRate === null}
+                  aria-pressed={displayCurrency === "USD"}
+                  aria-label="Показывать суммы в долларах США"
+                  aria-describedby="usd-rate-tooltip"
+                  className={`h-8 rounded-md px-2 disabled:cursor-not-allowed disabled:opacity-40 ${displayCurrency === "USD" ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}
+                >$</button>
+                <span
+                  id="usd-rate-tooltip"
+                  role="tooltip"
+                  className="pointer-events-none invisible absolute right-0 top-full z-50 mt-2 w-64 max-w-[calc(100vw-2rem)] translate-y-1 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-left text-xs leading-5 text-zinc-700 opacity-0 shadow-xl transition-all duration-150 group-hover:visible group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:visible group-focus-within:translate-y-0 group-focus-within:opacity-100 dark:border-white/[0.1] dark:bg-[#18181b] dark:text-zinc-200"
+                >
+                  {usdRateError || (usdRate !== null && usdRateDate
+                    ? `Курс ЦБ РФ на ${usdRateDate}: 1 USD = ${formatMoney(usdRate)}`
+                    : usdRate !== null
+                      ? `Курс ЦБ РФ: 1 USD = ${formatMoney(usdRate)}`
+                      : "Загрузка курса ЦБ РФ")}
+                </span>
+              </span>
+            </div>
+            {displayCurrency === "USD" && usdRate !== null && <span className="hidden text-[10px] text-zinc-500 lg:inline">ЦБ: {formatMoney(usdRate)} / $</span>}
+            {usdRateError && <span role="status" className="max-w-40 text-[10px] text-rose-500">Курс ЦБ недоступен</span>}
             <button
               onClick={() => {
                 const next = !privacyMode;
@@ -3270,7 +3375,9 @@ function App() {
                       </div>
                       <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                         {group.transactions.map((transaction) => {
-                          const transactionCategory = categoryByName.get(transaction.category);
+                          const transactionCategory = transaction.kind === "income" || transaction.kind === "expense"
+                            ? findCategoryForKind(transaction.category, transaction.kind)
+                            : undefined;
                           const uncategorized = isUncategorizedTransaction(transaction);
                           return (
                             <div key={transaction.id} className={`group flex items-center gap-3 py-3 ${uncategorized ? "rounded-lg bg-zinc-500/[0.05] px-2" : ""}`}>
@@ -3326,9 +3433,11 @@ function App() {
                     <span className="min-w-12 text-center text-sm font-semibold">{budgetYear}</span>
                     <button type="button" aria-label="Следующий год" onClick={() => setBudgetYear((year) => year + 1)} className="grid h-8 w-9 place-items-center text-zinc-500 hover:text-zinc-900 dark:hover:text-white"><ChevronDown size={16} className="-rotate-90" /></button>
                   </div>
-                  <button type="button" onClick={copyPreviousBudgetPlan} disabled={!budgetPlansLoaded} title={`Заменить планы ${budgetYear} года сохранённым планом ${budgetYear - 1} года`} className="flex h-9 items-center gap-2 rounded-lg border border-zinc-200 px-3 text-sm font-medium transition hover:bg-zinc-50 disabled:opacity-50 dark:border-white/[0.08] dark:hover:bg-white/[0.05]">
-                    <Archive size={15} /> Скопировать план с прошлого года
-                  </button>
+                  <TooltipPopup text={`Заменить планы ${budgetYear} года сохранённым планом ${budgetYear - 1} года`} className="inline-flex" tabIndex={-1}>
+                    <button type="button" onClick={copyPreviousBudgetPlan} disabled={!budgetPlansLoaded} className="flex h-9 items-center gap-2 rounded-lg border border-zinc-200 px-3 text-sm font-medium transition hover:bg-zinc-50 disabled:opacity-50 dark:border-white/[0.08] dark:hover:bg-white/[0.05]">
+                      <Archive size={15} /> Скопировать план с прошлого года
+                    </button>
+                  </TooltipPopup>
                 </div>
               </div>
 
@@ -3451,7 +3560,9 @@ function App() {
                           <button key={filter} type="button" aria-pressed={budgetExpenseFilter === filter} onClick={() => setBudgetExpenseFilter(filter)} className={`h-7 rounded-md px-2 ${budgetExpenseFilter === filter ? "bg-[#10a37f]/10 font-semibold text-[#10a37f]" : "text-zinc-500"}`}>{label}</button>
                         ))}
                       </div>
-                      <button type="button" onClick={fillBudgetPlanFromActual} title="Заменить краткосрочный план средним фактом за месяцы с расходами" className="h-8 rounded-lg border border-zinc-200 px-2.5 text-[10px] font-medium hover:bg-zinc-50 dark:border-white/[0.08] dark:hover:bg-white/[0.05]">Заполнить план по факту</button>
+                      <TooltipPopup text="Заменить краткосрочный план средним фактом за месяцы с расходами" className="inline-flex" tabIndex={-1}>
+                        <button type="button" onClick={fillBudgetPlanFromActual} className="h-8 rounded-lg border border-zinc-200 px-2.5 text-[10px] font-medium hover:bg-zinc-50 dark:border-white/[0.08] dark:hover:bg-white/[0.05]">Заполнить план по факту</button>
+                      </TooltipPopup>
                       <button type="button" onClick={() => {
                         if (budgetYear !== new Date().getFullYear() || budgetTab !== "expense") {
                           setBudgetYear(new Date().getFullYear());
@@ -3499,9 +3610,13 @@ function App() {
                                     <button type="button" aria-label={`${collapsedBudgetCategories.includes(category.id) ? "Развернуть" : "Свернуть"} ${category.name}`} aria-expanded={!collapsedBudgetCategories.includes(category.id)} onClick={() => setCollapsedBudgetCategories((current) => current.includes(category.id) ? current.filter((id) => id !== category.id) : [...current, category.id])} className="grid h-6 w-6 shrink-0 place-items-center rounded text-zinc-400 hover:bg-zinc-100 dark:hover:bg-white/[0.06]"><ChevronDown size={14} className={collapsedBudgetCategories.includes(category.id) ? "-rotate-90" : ""} /></button>
                                   ) : <span className="w-6 shrink-0" />}
                                   {!hasChildren ? (
-                                    <button type="button" aria-pressed={plan.mandatory} title="Переключить обязательность расхода" onClick={() => toggleBudgetMandatory(category.id)} className={`shrink-0 rounded-full px-2 py-1 text-[10px] ${plan.mandatory ? "bg-[#10a37f]/10 font-medium text-[#10a37f]" : "bg-zinc-100 text-zinc-500 dark:bg-white/[0.06]"}`}>{plan.mandatory ? "Да" : "Нет"}</button>
+                                    <TooltipPopup text="Переключить обязательность расхода" className="inline-flex shrink-0" tabIndex={-1}>
+                                      <button type="button" aria-pressed={plan.mandatory} onClick={() => toggleBudgetMandatory(category.id)} className={`shrink-0 rounded-full px-2 py-1 text-[10px] ${plan.mandatory ? "bg-[#10a37f]/10 font-medium text-[#10a37f]" : "bg-zinc-100 text-zinc-500 dark:bg-white/[0.06]"}`}>{plan.mandatory ? "Да" : "Нет"}</button>
+                                    </TooltipPopup>
                                   ) : <span className="w-7 shrink-0" />}
-                                  <span className={`truncate ${hasChildren ? "font-semibold" : ""}`} title={category.name}>{category.name}</span>
+                                  <TooltipPopup text={category.name} className="min-w-0 flex-1 truncate" tabIndex={-1}>
+                                    <span className={`block truncate ${hasChildren ? "font-semibold" : ""}`}>{category.name}</span>
+                                  </TooltipPopup>
                                 </div>
                               </td>
                               <td className={`sticky ${budgetMatrixFullscreen ? "left-[170px] w-[56px] px-1" : "left-[250px] w-[90px] px-2"} z-20 bg-white py-2 text-right tabular-nums text-zinc-500 dark:bg-[#111114]`}>{share.toFixed(0)}%</td>
@@ -3587,7 +3702,7 @@ function App() {
                 <Card className="overflow-hidden p-0">
                   <div className="border-b border-zinc-200 px-4 py-3 dark:border-white/[0.07]">
                     <h2 className="text-sm font-semibold">{budgetTab === "income" ? "Доходы" : "Инвестиции"} · {budgetYear}</h2>
-                    <p className="mt-1 text-xs text-zinc-500">{budgetTab === "income" ? "Поступления по созданным категориям" : "Пополнения по категориям с названием «Инвестиции», «Брокер» или «Портфель»"}</p>
+                    <p className="mt-1 text-xs text-zinc-500">{budgetTab === "income" ? "Поступления по созданным категориям" : "Расходы по категориям типа «Инвестиции» и категориям с названиями «Брокер» или «Портфель»"}</p>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="min-w-[2180px] w-full border-collapse text-xs">
@@ -3656,7 +3771,7 @@ function App() {
                             </tr>
                           );
                         })}
-                        {(budgetTab === "income" ? incomeBudgetRows : investmentBudgetRows).length === 0 && <tr><td colSpan={budgetTab === "income" ? 16 : 15} className="px-4 py-10 text-center text-sm text-zinc-500">{budgetTab === "income" ? "Нет категорий доходов." : "Не найдены категории инвестиций. Создайте категорию с названием, содержащим «Инвестиции», «Брокер» или «Портфель»."}</td></tr>}
+                        {(budgetTab === "income" ? incomeBudgetRows : investmentBudgetRows).length === 0 && <tr><td colSpan={budgetTab === "income" ? 16 : 15} className="px-4 py-10 text-center text-sm text-zinc-500">{budgetTab === "income" ? "Нет категорий доходов." : "Нет категорий типа «Инвестиции» и категорий с названиями «Инвестиции», «Брокер» или «Портфель»."}</td></tr>}
                         <tr className="border-t border-zinc-200 bg-zinc-50/70 font-semibold dark:border-white/[0.08] dark:bg-white/[0.025]">
                           <td className="sticky left-0 z-10 bg-zinc-50 px-4 py-3 dark:bg-[#151518]">Итого</td>
                           {budgetTab === "income" && <td className="sticky left-[260px] z-10 bg-zinc-50 px-2 py-3 text-right dark:bg-[#151518]">{formatMoney(budgetIncomePlan / 12)}<span className="block text-[10px] font-normal text-zinc-500">год: {formatMoney(budgetIncomePlan)}</span></td>}
@@ -4153,13 +4268,50 @@ function App() {
                         <CartesianGrid stroke="rgba(113,113,122,.12)" vertical={false} />
                         <XAxis dataKey="label" tick={{ fill: "#71717a", fontSize: 11 }} axisLine={false} tickLine={false} />
                         <YAxis tick={{ fill: "#71717a", fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={(value) => formatMoney(Number(value)).replace(",00 ₽", " ₽")} />
-                        <Tooltip cursor={{ fill: "rgba(113,113,122,.06)" }} formatter={(value: number | string) => formatMoney(Number(value))} contentStyle={{ background: "#18181b", border: "1px solid rgba(255,255,255,.09)", borderRadius: 10, color: "#fafafa" }} />
+                        <Tooltip cursor={{ fill: "rgba(113,113,122,.06)" }} content={({ active, payload, label }: any) => {
+                          if (!active || !payload?.length) return null;
+                          const item = payload[0].payload;
+                          const total = item.income + item.expense + item.investment;
+                          const previousTotal = item.previousIncome + item.previousExpense + item.previousInvestment;
+                          const rows = [
+                            ["Доходы", item.income, "#10b981", item.previousIncome],
+                            ["Расходы", item.expense, "#fb7185", item.previousExpense],
+                            ["Инвестиции", item.investment, "#3b82f6", item.previousInvestment],
+                          ] as const;
+                          return <div className="rounded-lg border border-white/[0.09] bg-[#18181b] px-3 py-2 text-xs text-zinc-100 shadow-xl">
+                            <p className="mb-1 font-semibold">{label}</p>
+                            {rows.map(([name, value, color, previousValue]) => (
+                              <div key={name}>
+                                <p className="flex items-center gap-2">
+                                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: color }} />
+                                  <span>{name}: {formatMoney(value)} · {total ? (value / total * 100).toFixed(1) : "0.0"}%</span>
+                                </p>
+                                {analyticsCompare && <p className="ml-4 text-zinc-400">
+                                  Прошлый период: {formatMoney(previousValue)} · {previousTotal ? (previousValue / previousTotal * 100).toFixed(1) : "0.0"}%
+                                </p>}
+                              </div>
+                            ))}
+                          </div>;
+                        }} />
                         <Bar dataKey="income" name="Доходы" fill="#10b981" radius={[4, 4, 0, 0]} />
                         <Bar dataKey="expense" name="Расходы" fill="#fb7185" radius={[4, 4, 0, 0]} onClick={(data: any) => {
                           const step = data?.payload || data;
-                          if (step?.startDate) openAnalyticsOperations({ label: `${step.label} ${analyticsPeriodMonth === "all" ? analyticsYear : analyticsMonthNames[analyticsPeriodMonth]}`, startDate: step.startDate, endDate: step.endDate });
+                          if (step?.startDate) openAnalyticsOperations({
+                            label: `${step.label} ${analyticsPeriodMonth === "all" ? analyticsYear : analyticsMonthNames[analyticsPeriodMonth]}`,
+                            startDate: step.startDate,
+                            endDate: step.endDate,
+                            categoryNames: expenseCategories.map((category) => category.name),
+                          });
                         }} />
-                        <Bar dataKey="investment" name="Инвестиции" fill="#3b82f6" radius={[4, 4, 0, 0]} />
+                        <Bar dataKey="investment" name="Инвестиции" fill="#3b82f6" radius={[4, 4, 0, 0]} onClick={(data: any) => {
+                          const step = data?.payload || data;
+                          if (step?.startDate) openAnalyticsOperations({
+                            label: `${step.label} · инвестиции`,
+                            startDate: step.startDate,
+                            endDate: step.endDate,
+                            categoryNames: investmentCategories.map((category) => category.name),
+                          });
+                        }} />
                         {analyticsCompare && <Line dataKey="previousIncome" name="Доходы · прошлый период" stroke="#6ee7b7" strokeDasharray="5 4" dot={false} />}
                         {analyticsCompare && <Line dataKey="previousExpense" name="Расходы · прошлый период" stroke="#fda4af" strokeDasharray="5 4" dot={false} />}
                         {analyticsCompare && <Line dataKey="previousInvestment" name="Инвестиции · прошлый период" stroke="#93c5fd" strokeDasharray="5 4" dot={false} />}
@@ -4190,11 +4342,23 @@ function App() {
                         }} />
                         <Bar dataKey="mandatory" name="Обязательные" stackId="expenses" fill="#10a37f" onClick={(data: any) => {
                           const step = data?.payload || data;
-                          if (step?.startDate) openAnalyticsOperations({ label: `${step.label} · обязательные`, startDate: step.startDate, endDate: step.endDate });
+                          if (step?.startDate) openAnalyticsOperations({
+                            label: `${step.label} · обязательные`,
+                            startDate: step.startDate,
+                            endDate: step.endDate,
+                            categoryNames: expenseCategories.map((category) => category.name),
+                            expenseClass: "mandatory",
+                          });
                         }} />
                         <Bar dataKey="optional" name="Необязательные" stackId="expenses" fill="#fb7185" radius={[4, 4, 0, 0]} onClick={(data: any) => {
                           const step = data?.payload || data;
-                          if (step?.startDate) openAnalyticsOperations({ label: `${step.label} · необязательные`, startDate: step.startDate, endDate: step.endDate });
+                          if (step?.startDate) openAnalyticsOperations({
+                            label: `${step.label} · необязательные`,
+                            startDate: step.startDate,
+                            endDate: step.endDate,
+                            categoryNames: expenseCategories.map((category) => category.name),
+                            expenseClass: "optional",
+                          });
                         }} />
                         {analyticsCompare && <Line dataKey="previousMandatory" name="Обязательные · прошлый период" stroke="#6ee7b7" strokeDasharray="5 4" dot={false} />}
                         {analyticsCompare && <Line dataKey="previousOptional" name="Необязательные · прошлый период" stroke="#fda4af" strokeDasharray="5 4" dot={false} />}
@@ -4217,7 +4381,18 @@ function App() {
                         <CartesianGrid stroke="rgba(113,113,122,.12)" vertical={false} />
                         <XAxis dataKey="label" tick={{ fill: "#71717a", fontSize: 11 }} axisLine={false} tickLine={false} />
                         <YAxis tick={{ fill: "#71717a", fontSize: 10 }} axisLine={false} tickLine={false} />
-                        <Tooltip formatter={(value: number | string) => formatMoney(Number(value))} contentStyle={{ background: "#18181b", border: "1px solid rgba(255,255,255,.09)", borderRadius: 10, color: "#fafafa" }} />
+                        <Tooltip content={({ active, payload, label }: any) => {
+                          if (!active || !payload?.length) return null;
+                          const item = payload[0].payload;
+                          const percent = incomeSourceTotal ? item.value / incomeSourceTotal * 100 : 0;
+                          const previousPercent = incomeSourcePreviousTotal ? item.previousValue / incomeSourcePreviousTotal * 100 : 0;
+                          return <div className="rounded-lg border border-white/[0.09] bg-[#18181b] px-3 py-2 text-xs text-zinc-100 shadow-xl">
+                            <p className="font-semibold">{label}</p>
+                            <p className="mt-1">Поступления: {formatMoney(item.value)} · {percent.toFixed(1)}% периода</p>
+                            <p className="text-zinc-400">Среднее: {formatMoney(item.average)}</p>
+                            {analyticsCompare && <p className="mt-1 text-zinc-400">Прошлый период: {formatMoney(item.previousValue)} · {previousPercent.toFixed(1)}%</p>}
+                          </div>;
+                        }} />
                         <Bar dataKey="value" name="Поступления" fill="#10b981" radius={[4, 4, 0, 0]} />
                         <Line dataKey="average" name="Среднее" type="monotone" stroke="#a1a1aa" strokeDasharray="5 5" dot={false} />
                         {analyticsCompare && <Line dataKey="previousValue" name="Прошлый период" type="monotone" stroke="#6ee7b7" strokeDasharray="5 4" dot={false} />}
@@ -4227,7 +4402,7 @@ function App() {
                 </Card>
 
                 <Card className="min-h-[380px] xl:col-span-2 xl:row-start-2">
-                  <CardHeader title="Структура расходов по категориям" subtitle="Основные категории из справочника · нажмите столбец для списка операций" />
+                  <CardHeader title="Структура расходов по категориям" subtitle="Основные категории из справочника · выберите категорию для детализации" />
                   <div className="mt-3 grid min-h-[300px] grid-cols-1 gap-3 md:grid-cols-2">
                     <div className="h-[300px]">
                       <ResponsiveContainer width="100%" height="100%">
@@ -4243,7 +4418,7 @@ function App() {
                                 <div className="rounded-lg border border-white/[0.09] bg-[#18181b] px-3 py-2 text-xs text-zinc-100 shadow-xl">
                                   <p className="font-semibold">{item.name}</p>
                                   <p className="mt-1">{formatMoney(item.value)} · {percent.toFixed(1)}%</p>
-                                  {analyticsCompare && <p className="mt-1 text-zinc-400">Прошлый период: {formatMoney(item.previousValue)}</p>}
+                                  {analyticsCompare && <p className="mt-1 text-zinc-400">Прошлый период: {formatMoney(item.previousValue)} · {expenseParentPreviousTotal ? (item.previousValue / expenseParentPreviousTotal * 100).toFixed(1) : "0.0"}%</p>}
                                 </div>
                               );
                             }}
@@ -4252,9 +4427,7 @@ function App() {
                             const item = data?.payload || data;
                             if (!item?.id) return;
                             setSelectedExpenseParentId(Number(item.id));
-                            const firstDay = analyticsPeriodMonth === "all" ? `${analyticsYear}-01-01` : dateKey(new Date(analyticsYear, analyticsPeriodMonth, 1));
-                            const lastDay = analyticsPeriodMonth === "all" ? `${analyticsYear}-12-31` : dateKey(new Date(analyticsYear, analyticsPeriodMonth + 1, 0));
-                            openAnalyticsOperations({ label: item.name, startDate: firstDay, endDate: lastDay, categoryNames: item.categoryNames });
+                            setAnalyticsTrendCategoryId(null);
                           }}>
                             {expenseParentRows.map((item) => <Cell key={item.id} fill={selectedExpenseParent?.id === item.id ? "#10a37f" : (item.color || "#71717a")} />)}
                           </Bar>
@@ -4281,7 +4454,16 @@ function App() {
                             <BarChart data={expenseSubcategoryRows} layout="vertical" margin={{ top: 4, right: 12, left: 4, bottom: 4 }}>
                               <XAxis type="number" hide />
                               <YAxis type="category" dataKey="name" width={82} tick={{ fill: "#71717a", fontSize: 10 }} axisLine={false} tickLine={false} />
-                              <Tooltip formatter={(value: number | string) => formatMoney(Number(value))} contentStyle={{ background: "#18181b", border: "1px solid rgba(255,255,255,.09)", borderRadius: 10, color: "#fafafa" }} />
+                              <Tooltip content={({ active, payload }: any) => {
+                                if (!active || !payload?.length) return null;
+                                const item = payload[0].payload as { name: string; value: number; previousValue: number };
+                                const percent = expenseSubcategoryTotal ? item.value / expenseSubcategoryTotal * 100 : 0;
+                                return <div className="rounded-lg border border-white/[0.09] bg-[#18181b] px-3 py-2 text-xs text-zinc-100 shadow-xl">
+                                  <p className="font-semibold">{item.name}</p>
+                                  <p className="mt-1">{formatMoney(item.value)} · {percent.toFixed(1)}% категории</p>
+                                  {analyticsCompare && <p className="mt-1 text-zinc-400">Прошлый период: {formatMoney(item.previousValue)}</p>}
+                                </div>;
+                              }} />
                               <Bar dataKey="value" name="Расходы" fill="#fb7185" radius={[0, 4, 4, 0]} onClick={(data: any) => {
                                 const item = data?.payload || data;
                                 if (item?.name) {
@@ -4301,7 +4483,18 @@ function App() {
                               <CartesianGrid stroke="rgba(113,113,122,.12)" vertical={false} />
                               <XAxis dataKey="label" tick={{ fill: "#71717a", fontSize: 9 }} axisLine={false} tickLine={false} />
                               <YAxis tick={{ fill: "#71717a", fontSize: 9 }} axisLine={false} tickLine={false} />
-                              <Tooltip formatter={(value: number | string) => formatMoney(Number(value))} contentStyle={{ background: "#18181b", border: "1px solid rgba(255,255,255,.09)", borderRadius: 10, color: "#fafafa" }} />
+                              <Tooltip content={({ active, payload, label }: any) => {
+                                if (!active || !payload?.length) return null;
+                                const item = payload[0].payload;
+                                const percent = analyticsTrendTotal ? item.value / analyticsTrendTotal * 100 : 0;
+                                const previousPercent = analyticsTrendPreviousTotal ? item.previousValue / analyticsTrendPreviousTotal * 100 : 0;
+                                return <div className="rounded-lg border border-white/[0.09] bg-[#18181b] px-3 py-2 text-xs text-zinc-100 shadow-xl">
+                                  <p className="font-semibold">{label}</p>
+                                  <p className="mt-1">Расходы: {formatMoney(item.value)} · {percent.toFixed(1)}% периода</p>
+                                  <p className="text-zinc-400">Среднее: {formatMoney(analyticsTrendAverage)}</p>
+                                  {analyticsCompare && <p className="mt-1 text-zinc-400">Прошлый период: {formatMoney(item.previousValue)} · {previousPercent.toFixed(1)}%</p>}
+                                </div>;
+                              }} />
                               <Bar dataKey="value" name="Расходы" fill="#fb7185" radius={[3, 3, 0, 0]} onClick={(data: any) => {
                                 const step = data?.payload || data;
                                 if (step?.startDate && selectedAnalyticsTrendCategory) openAnalyticsOperations({ label: `${selectedAnalyticsTrendCategory.name} · ${step.label}`, startDate: step.startDate, endDate: step.endDate, categoryNames: [selectedAnalyticsTrendCategory.name] });
@@ -5133,8 +5326,8 @@ function App() {
                   aria-pressed={transactionKind === option.kind}
                   onClick={() => {
                     if (option.kind === "income" || option.kind === "expense") {
-                      const selectedCategory = categoryByName.get(transactionCategoryInput);
-                      if (selectedCategory && selectedCategory.kind !== "both" && selectedCategory.kind !== option.kind) {
+                      const selectedCategory = findCategoryForKind(transactionCategoryInput, option.kind);
+                      if (!selectedCategory && transactionCategoryInput) {
                         setTransactionCategoryInput("");
                       }
                     }
@@ -5256,8 +5449,8 @@ function App() {
             }} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"><option value="">Основная категория</option>{sortedCategories.filter((category) => !category.parent_id).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
             <label className="block text-xs text-zinc-500">Тип категории<select name="kind" value={categoryKind} disabled={Boolean(categoryParentId)} onChange={(event) => {
               const kind = event.target.value;
-              if (kind === "income" || kind === "expense" || kind === "both") setCategoryKind(kind);
-            }} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm disabled:opacity-60 dark:border-white/[0.09]"><option value="expense">Расход</option><option value="income">Доход</option><option value="both">Доходы и расходы</option></select></label>
+              if (kind === "income" || kind === "expense" || kind === "investment" || kind === "both") setCategoryKind(kind);
+            }} className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm disabled:opacity-60 dark:border-white/[0.09]"><option value="expense">Расход</option><option value="income">Доход</option><option value="investment">Инвестиции</option>{categoryKind === "both" && <option value="both" disabled>Доходы и расходы (устаревший тип)</option>}</select></label>
             {categoryParentId && <p className="-mt-2 text-xs text-zinc-500">Тип подкатегории наследуется от родительской категории.</p>}
             <div>
               <label htmlFor="category-color" className="text-xs text-zinc-500">Цвет{categoryParentId ? " (наследуется от родителя)" : ""}</label>
@@ -5282,12 +5475,14 @@ function App() {
                   <div className="flex items-center gap-2">
                     <span className="h-3 w-3 rounded-full" style={{ backgroundColor: parent.color }} />
                     <span className="min-w-0 flex-1 truncate text-sm font-medium">{parent.name}</span>
+                    <button type="button" onClick={() => openCategoryEditor(parent)} className="text-zinc-400 hover:text-[#10a37f]" aria-label={`Редактировать категорию ${parent.name}`}><Pencil size={14} /></button>
                     <button type="button" onClick={() => { setCategoryDeleteError(""); setCategoryDeleteTarget(parent); }} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${parent.name}`}><Trash2 size={14} /></button>
                   </div>
                   {sortedCategories.filter((category) => category.parent_id === parent.id).map((child) => (
                     <div key={child.id} className="ml-5 mt-2 flex items-center gap-2">
                       <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: child.color }} />
                       <span className="min-w-0 flex-1 truncate text-sm text-zinc-500">{child.name}</span>
+                      <button type="button" onClick={() => openCategoryEditor(child)} className="text-zinc-400 hover:text-[#10a37f]" aria-label={`Редактировать категорию ${child.name}`}><Pencil size={13} /></button>
                       <button type="button" onClick={() => { setCategoryDeleteError(""); setCategoryDeleteTarget(child); }} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${child.name}`}><Trash2 size={13} /></button>
                     </div>
                   ))}
@@ -5297,12 +5492,55 @@ function App() {
                 <div key={category.id} className="flex items-center gap-2 rounded-lg border border-zinc-200 p-3 dark:border-white/[0.08]">
                   <span className="h-3 w-3 rounded-full" style={{ backgroundColor: category.color }} />
                   <span className="min-w-0 flex-1 truncate text-sm">{category.name}</span>
+                  <button type="button" onClick={() => openCategoryEditor(category)} className="text-zinc-400 hover:text-[#10a37f]" aria-label={`Редактировать категорию ${category.name}`}><Pencil size={14} /></button>
                   <button type="button" onClick={() => { setCategoryDeleteError(""); setCategoryDeleteTarget(category); }} className="text-zinc-400 hover:text-rose-500" aria-label={`Удалить категорию ${category.name}`}><Trash2 size={14} /></button>
                 </div>
               ))}
               {categories.length === 0 && <p className="py-4 text-center text-sm text-zinc-500">Категорий пока нет</p>}
             </div>
           </div>
+        </Modal>
+      )}
+
+      {editingCategory && (
+        <Modal title="Редактировать категорию" close={() => setEditingCategory(null)}>
+          <form onSubmit={updateCategory} autoComplete="off" className="space-y-4">
+            <label className="block text-xs text-zinc-500">
+              Название
+              <input
+                autoFocus
+                required
+                value={categoryEditName}
+                onChange={(event) => setCategoryEditName(event.target.value)}
+                className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"
+              />
+            </label>
+            {editingCategory.parent_id === null ? (
+              <label className="block text-xs text-zinc-500">
+                Тип категории
+                <select
+                  value={categoryEditKind}
+                  onChange={(event) => {
+                    const kind = event.target.value;
+                    if (kind === "income" || kind === "expense" || kind === "investment" || kind === "both") setCategoryEditKind(kind);
+                  }}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-zinc-200 bg-transparent px-3 text-sm dark:border-white/[0.09]"
+                >
+                  <option value="expense">Расход</option>
+                  <option value="income">Доход</option>
+                  <option value="investment">Инвестиции</option>
+                  {categoryEditKind === "both" && <option value="both" disabled>Доходы и расходы (устаревший тип)</option>}
+                </select>
+              </label>
+            ) : (
+              <p className="text-xs text-zinc-500">Тип подкатегории наследуется от родительской категории.</p>
+            )}
+            {categoryEditError && <p role="alert" className="text-sm text-rose-500">{categoryEditError}</p>}
+            <div className="grid grid-cols-2 gap-3">
+              <button type="button" onClick={() => setEditingCategory(null)} disabled={categoryUpdating} className="h-10 rounded-lg border border-zinc-200 text-sm disabled:opacity-50 dark:border-white/[0.09]">Отмена</button>
+              <button type="submit" disabled={categoryUpdating || !categoryEditName.trim()} className="h-10 rounded-lg bg-violet-600 text-sm font-medium text-white disabled:opacity-50">{categoryUpdating ? "Сохранение..." : "Сохранить"}</button>
+            </div>
+          </form>
         </Modal>
       )}
 
