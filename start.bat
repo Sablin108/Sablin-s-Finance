@@ -41,8 +41,29 @@ if not exist "%ROOT%frontend\node_modules\vite\bin\vite.js" (
     popd
 )
 
-start "Sablin's Finance - Backend" /D "%ROOT%backend" cmd /k ".venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000"
-start "Sablin's Finance - Frontend" /D "%ROOT%frontend" cmd /k "npm run dev -- --open"
+powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8001/openapi.json' -TimeoutSec 2; if ($r.Content.Contains('Sablin Finance API')) { exit 0 } } catch {}; exit 1"
+if errorlevel 1 (
+    powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(3); do { try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8001/openapi.json' -TimeoutSec 2; if ($r.Content.Contains('Sablin Finance API')) { exit 0 } } catch {}; Start-Sleep -Milliseconds 500 } while ((Get-Date) -lt $deadline); exit 1"
+)
+if errorlevel 1 (
+    start "Sablin's Finance - Backend" /D "%ROOT%backend" cmd /k ".venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8001"
+)
+
+powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(30); do { try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8001/openapi.json' -TimeoutSec 2; if ($r.Content.Contains('Sablin Finance API')) { exit 0 } } catch {}; Start-Sleep -Milliseconds 500 } while ((Get-Date) -lt $deadline); exit 1"
+if errorlevel 1 (
+    echo Backend did not become ready on port 8001. Check the backend window.
+    goto :failed
+) else (
+    echo Backend is ready on port 8001.
+)
+
+powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://localhost:5175/' -TimeoutSec 2; if ($r.Content.Contains('Sablin''s Finance')) { exit 0 } } catch {}; exit 1"
+if errorlevel 1 (
+    start "Sablin's Finance - Frontend" /D "%ROOT%frontend" cmd /k "npm run dev -- --open"
+) else (
+    echo Frontend already running on port 5175; opening the existing app.
+    start "" "http://localhost:5175"
+)
 exit /b 0
 
 :failed

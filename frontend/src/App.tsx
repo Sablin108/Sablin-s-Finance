@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowDownLeft,
@@ -222,6 +222,91 @@ type BudgetCategoryPlan = {
 };
 
 type BudgetPlans = Record<string, Record<string, BudgetCategoryPlan>>;
+
+type AppDataKey = "goals" | "budget_plans" | "monthly_budget" | "confirmed_no_spend_days";
+type AppDataSettings = {
+  goals: Goal[];
+  budget_plans: BudgetPlans;
+  monthly_budget: number | null;
+  confirmed_no_spend_days: string[];
+};
+type AppDataResponse = {
+  settings: AppDataSettings;
+  initialized: Record<AppDataKey, boolean>;
+};
+
+const appDataStorageKeys: Record<AppDataKey, string> = {
+  goals: "sablins-finance-goals",
+  budget_plans: "sablins-finance-budget-plans",
+  monthly_budget: "sablins-finance-monthly-budget-rub",
+  confirmed_no_spend_days: "sablins-finance-confirmed-no-spend-days",
+};
+
+const appDataSettingLabels: Record<AppDataKey, string> = {
+  goals: "цели",
+  budget_plans: "планы бюджета",
+  monthly_budget: "месячный лимит расходов",
+  confirmed_no_spend_days: "отметки дней без расходов",
+};
+
+function appDataConflictWarning(conflicts: AppDataKey[]) {
+  const labels = conflicts.map((key) => appDataSettingLabels[key]).join(", ");
+  return `В браузере и SQLite различаются настройки: ${labels}. Приложение использует данные из SQLite, а старая копия браузера сохранена. Если данные в приложении верны, выберите «Оставить SQLite и удалить копию».`;
+}
+
+function parseGoals(value: unknown): Goal[] {
+  if (!Array.isArray(value) || value.some((goal) => typeof goal !== "object" || goal === null || Array.isArray(goal))) {
+    throw new Error("Список целей имеет неверный формат");
+  }
+  return value as Goal[];
+}
+
+function parseBudgetPlans(value: unknown): BudgetPlans {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("Планы бюджета имеют неверный формат");
+  }
+  const parsed: BudgetPlans = {};
+  Object.entries(value).forEach(([year, yearPlans]) => {
+    if (typeof yearPlans !== "object" || yearPlans === null || Array.isArray(yearPlans)) {
+      throw new Error(`Планы бюджета за ${year} год имеют неверный формат`);
+    }
+    const categoryPlans: Record<string, BudgetCategoryPlan> = {};
+    Object.entries(yearPlans).forEach(([categoryId, value]) => {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new Error(`План категории ${categoryId} имеет неверный формат`);
+      }
+      const plan = value as Record<string, unknown>;
+      if (
+        typeof plan.monthly !== "number" || !Number.isFinite(plan.monthly) || plan.monthly < 0
+        || typeof plan.reserveYear !== "number" || !Number.isFinite(plan.reserveYear) || plan.reserveYear < 0
+        || typeof plan.mandatory !== "boolean"
+        || plan.includeInIncomeTotal !== undefined && typeof plan.includeInIncomeTotal !== "boolean"
+      ) {
+        throw new Error(`План категории ${categoryId} содержит некорректные значения`);
+      }
+      categoryPlans[categoryId] = {
+        monthly: plan.monthly,
+        reserveYear: plan.reserveYear,
+        mandatory: plan.mandatory,
+        includeInIncomeTotal: plan.includeInIncomeTotal !== false,
+      };
+    });
+    parsed[year] = categoryPlans;
+  });
+  return parsed;
+}
+
+function parseConfirmedNoSpendDays(value: unknown): string[] {
+  if (!Array.isArray(value) || value.some((day) =>
+    typeof day !== "string"
+    || !/^\d{4}-\d{2}-\d{2}$/.test(day)
+    || !Number.isFinite(Date.parse(`${day}T00:00:00Z`))
+    || new Date(`${day}T00:00:00Z`).toISOString().slice(0, 10) !== day
+  )) {
+    throw new Error("Список подтверждённых дней имеет неверный формат");
+  }
+  return value as string[];
+}
 
 const operationPageSize = 30;
 
@@ -503,16 +588,21 @@ function App() {
   const backupFileInputRef = useRef<HTMLInputElement>(null);
   const accountFormRef = useRef<HTMLFormElement>(null);
   const accountAdjustmentDecision = useRef<boolean | null>(null);
-  const [goals, setGoals] = useState<Goal[]>(() => {
-    try {
-      const savedGoals = window.localStorage.getItem("sablins-finance-goals");
-      if (!savedGoals) return [];
-      const parsedGoals = JSON.parse(savedGoals) as Goal[];
-      return Array.isArray(parsedGoals) ? parsedGoals : [];
-    } catch {
-      return [];
-    }
+  const [appDataLoaded, setAppDataLoaded] = useState(false);
+  const [appDataError, setAppDataError] = useState("");
+  const [appDataWarning, setAppDataWarning] = useState("");
+  const [appDataConflicts, setAppDataConflicts] = useState<AppDataKey[]>([]);
+  const [appDataConflictModalOpen, setAppDataConflictModalOpen] = useState(false);
+  const [appDataConflictError, setAppDataConflictError] = useState("");
+  const appDataBaselineRef = useRef<Record<AppDataKey, string>>({
+    goals: "[]",
+    budget_plans: "{}",
+    monthly_budget: "null",
+    confirmed_no_spend_days: "[]",
   });
+  const appDataSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const appDataBootstrapPromiseRef = useRef<Promise<{ data: AppDataResponse; warning: string; conflicts: AppDataKey[] }> | null>(null);
+  const [goals, setGoals] = useState<Goal[]>([]);
   const [goalModalOpen, setGoalModalOpen] = useState(false);
   const [editingGoal, setEditingGoal] = useState<Goal | null>(null);
   const [selectedGoal, setSelectedGoal] = useState<Goal | null>(null);
@@ -531,6 +621,59 @@ function App() {
     startValue: "",
     color: "#10a37f",
   });
+
+  const hydrateAppData = useCallback((data: AppDataResponse) => {
+    const settings: AppDataSettings = {
+      goals: parseGoals(data.settings.goals),
+      budget_plans: parseBudgetPlans(data.settings.budget_plans),
+      monthly_budget: data.settings.monthly_budget,
+      confirmed_no_spend_days: parseConfirmedNoSpendDays(data.settings.confirmed_no_spend_days),
+    };
+    if (
+      settings.monthly_budget !== null
+      && (!Number.isFinite(settings.monthly_budget) || settings.monthly_budget < 0)
+    ) {
+      throw new Error("Сохранённый лимит расходов имеет неверный формат");
+    }
+
+    appDataBaselineRef.current = {
+      goals: JSON.stringify(settings.goals),
+      budget_plans: JSON.stringify(settings.budget_plans),
+      monthly_budget: JSON.stringify(settings.monthly_budget),
+      confirmed_no_spend_days: JSON.stringify(settings.confirmed_no_spend_days),
+    };
+    setGoals(settings.goals);
+    setBudgetPlans(settings.budget_plans);
+    setBudgetPlansLoaded(true);
+    setMonthlyBudget(settings.monthly_budget);
+    setMonthlyBudgetInput(settings.monthly_budget === null ? "" : String(settings.monthly_budget));
+    setConfirmedNoSpendDays(new Set(settings.confirmed_no_spend_days));
+    setAppDataLoaded(true);
+  }, []);
+
+  const persistAppSetting = useCallback((key: AppDataKey, value: AppDataSettings[AppDataKey]) => {
+    if (!appDataLoaded) return;
+    const serialized = JSON.stringify(value);
+    if (appDataBaselineRef.current[key] === serialized) return;
+
+    appDataSaveQueueRef.current = appDataSaveQueueRef.current
+      .then(async () => {
+        const response = await fetch(`/api/app-data/${key}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ value }),
+        });
+        const result = await response.json().catch(() => null) as { detail?: string } | null;
+        if (!response.ok) {
+          throw new Error(result?.detail || `Не удалось сохранить настройку ${key} (ошибка ${response.status})`);
+        }
+        appDataBaselineRef.current[key] = serialized;
+        setAppDataError("");
+      })
+      .catch((error: unknown) => {
+        setAppDataError(error instanceof Error ? error.message : `Не удалось сохранить настройку ${key}`);
+      });
+  }, [appDataLoaded]);
 
   useEffect(() => {
     if (!accountModalOpen) return;
@@ -805,92 +948,120 @@ function App() {
   }, []);
 
   useEffect(() => {
-    try {
-      const savedBudget = window.localStorage.getItem("sablins-finance-monthly-budget-rub");
-      if (savedBudget === null) return;
-      const amount = Number(savedBudget);
-      if (!Number.isFinite(amount) || amount < 0) {
-        setMonthlyBudgetError("Сохранённый лимит расходов некорректен");
-        return;
-      }
-      setMonthlyBudget(amount);
-      setMonthlyBudgetInput(savedBudget);
-    } catch (error) {
-      setMonthlyBudgetError(error instanceof Error ? error.message : "Не удалось загрузить сохранённый лимит расходов");
-    }
-  }, []);
+    let cancelled = false;
+    if (!appDataBootstrapPromiseRef.current) {
+      appDataBootstrapPromiseRef.current = (async () => {
+        const response = await fetch("/api/app-data");
+        if (!response.ok) throw new Error(`Не удалось загрузить настройки (ошибка ${response.status})`);
+        let appData = await response.json() as AppDataResponse;
+        const legacy: Partial<AppDataSettings> = {};
+        const legacySources: Partial<Record<AppDataKey, string>> = {};
+        const warnings: string[] = [];
 
-  useEffect(() => {
-    try {
-      const savedDays = window.localStorage.getItem("sablins-finance-confirmed-no-spend-days");
-      if (savedDays === null) return;
-      const parsedDays: unknown = JSON.parse(savedDays);
-      if (!Array.isArray(parsedDays) || parsedDays.some((day) => typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day))) {
-        throw new Error("Список подтверждённых дней имеет неверный формат");
-      }
-      setConfirmedNoSpendDays(new Set(parsedDays));
-    } catch (error) {
-      setCalendarConfirmationError(error instanceof Error ? error.message : "Не удалось загрузить подтверждённые дни");
-    }
-  }, []);
-
-  useEffect(() => {
-    window.localStorage.setItem("sablins-finance-goals", JSON.stringify(goals));
-  }, [goals]);
-
-  useEffect(() => {
-    try {
-      const savedPlans = window.localStorage.getItem("sablins-finance-budget-plans");
-      if (savedPlans) {
-        const parsed: unknown = JSON.parse(savedPlans);
-        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-          throw new Error("Сохранённые планы бюджета имеют неверный формат");
-        }
-        const loadedPlans: BudgetPlans = {};
-        Object.entries(parsed).forEach(([year, yearPlans]) => {
-          if (typeof yearPlans !== "object" || yearPlans === null || Array.isArray(yearPlans)) {
-            throw new Error(`Планы бюджета за ${year} год имеют неверный формат`);
+        const readLegacy = (key: AppDataKey) => {
+          try {
+            const raw = window.localStorage.getItem(appDataStorageKeys[key]);
+            if (raw !== null) legacySources[key] = appDataStorageKeys[key];
+            return raw;
+          } catch {
+            warnings.push("Не удалось прочитать старые данные браузера");
+            return null;
           }
-          const categoryPlans: Record<string, BudgetCategoryPlan> = {};
-          Object.entries(yearPlans).forEach(([categoryId, value]) => {
-            if (typeof value !== "object" || value === null || Array.isArray(value)) {
-              throw new Error(`План категории ${categoryId} имеет неверный формат`);
-            }
-            const plan = value as Record<string, unknown>;
-            if (
-              typeof plan.monthly !== "number" || !Number.isFinite(plan.monthly) || plan.monthly < 0
-              || typeof plan.reserveYear !== "number" || !Number.isFinite(plan.reserveYear) || plan.reserveYear < 0
-              || typeof plan.mandatory !== "boolean"
-              || plan.includeInIncomeTotal !== undefined && typeof plan.includeInIncomeTotal !== "boolean"
-            ) {
-              throw new Error(`План категории ${categoryId} содержит некорректные значения`);
-            }
-            categoryPlans[categoryId] = {
-              monthly: plan.monthly,
-              reserveYear: plan.reserveYear,
-              mandatory: plan.mandatory,
-              includeInIncomeTotal: plan.includeInIncomeTotal !== false,
-            };
-          });
-          loadedPlans[year] = categoryPlans;
+        };
+
+        const parseLegacy = <K extends AppDataKey>(
+          key: K,
+          parse: (raw: string) => AppDataSettings[K],
+        ) => {
+          const raw = readLegacy(key);
+          if (raw === null) return;
+          try {
+            Object.assign(legacy, { [key]: parse(raw) });
+          } catch (error) {
+            warnings.push(error instanceof Error ? error.message : `Не удалось прочитать старую настройку ${key}`);
+          }
+        };
+
+        parseLegacy("goals", (raw) => parseGoals(JSON.parse(raw)));
+        parseLegacy("budget_plans", (raw) => parseBudgetPlans(JSON.parse(raw)));
+        parseLegacy("monthly_budget", (raw) => {
+          const amount = Number(raw);
+          if (!Number.isFinite(amount) || amount < 0) throw new Error("Сохранённый лимит расходов имеет неверный формат");
+          return amount;
         });
-        setBudgetPlans(loadedPlans);
-      }
-    } catch (error) {
-      setBudgetError(error instanceof Error ? error.message : "Не удалось загрузить планы бюджета");
-    } finally {
-      setBudgetPlansLoaded(true);
+        parseLegacy("confirmed_no_spend_days", (raw) => parseConfirmedNoSpendDays(JSON.parse(raw)));
+
+        const migrationKeys = Object.keys(legacy) as AppDataKey[];
+        let conflicts: AppDataKey[] = [];
+        if (migrationKeys.length > 0) {
+          try {
+            const migrationResponse = await fetch("/api/app-data/import-legacy", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(legacy),
+            });
+            const result = await migrationResponse.json().catch(() => null) as
+              (AppDataResponse & { imported: AppDataKey[]; unchanged: AppDataKey[]; conflicts: AppDataKey[]; detail?: string }) | null;
+            if (!migrationResponse.ok || !result) {
+              throw new Error(result?.detail || `Не удалось перенести старые настройки (ошибка ${migrationResponse.status})`);
+            }
+            appData = result;
+            conflicts = result.conflicts;
+            for (const key of [...result.imported, ...result.unchanged]) {
+              const storageKey = legacySources[key];
+              if (!storageKey) continue;
+              try {
+                window.localStorage.removeItem(storageKey);
+              } catch {
+                warnings.push("Не удалось удалить перенесённую копию настроек из браузера");
+              }
+            }
+          } catch (error) {
+            warnings.push(error instanceof Error ? error.message : "Не удалось перенести старые настройки");
+          }
+        }
+
+        if (conflicts.length > 0) {
+          warnings.push(appDataConflictWarning(conflicts));
+        }
+        return { data: appData, warning: warnings.join(". "), conflicts };
+      })();
     }
-  }, []);
+
+    const bootstrapPromise = appDataBootstrapPromiseRef.current;
+    if (!bootstrapPromise) return;
+    bootstrapPromise
+      .then(({ data, warning, conflicts }) => {
+        if (cancelled) return;
+        hydrateAppData(data);
+        setAppDataWarning(warning);
+        setAppDataConflicts(conflicts);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setAppDataError(error instanceof Error ? error.message : "Не удалось загрузить настройки из SQLite");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrateAppData]);
 
   useEffect(() => {
-    if (!budgetPlansLoaded) return;
-    try {
-      window.localStorage.setItem("sablins-finance-budget-plans", JSON.stringify(budgetPlans));
-    } catch (error) {
-      setBudgetError(error instanceof Error ? error.message : "Не удалось сохранить планы бюджета");
-    }
-  }, [budgetPlans, budgetPlansLoaded]);
+    persistAppSetting("goals", goals);
+  }, [appDataLoaded, goals, persistAppSetting]);
+
+  useEffect(() => {
+    persistAppSetting("budget_plans", budgetPlans);
+  }, [appDataLoaded, budgetPlans, persistAppSetting]);
+
+  useEffect(() => {
+    persistAppSetting("monthly_budget", monthlyBudget);
+  }, [appDataLoaded, monthlyBudget, persistAppSetting]);
+
+  useEffect(() => {
+    persistAppSetting("confirmed_no_spend_days", [...confirmedNoSpendDays].sort());
+  }, [appDataLoaded, confirmedNoSpendDays, persistAppSetting]);
 
   useEffect(() => {
     Promise.all([
@@ -1135,7 +1306,11 @@ function App() {
       const downloadUrl = URL.createObjectURL(await response.blob());
       const link = document.createElement("a");
       link.href = downloadUrl;
-      link.download = "sablin-finance-backup.json";
+      const now = new Date();
+      const day = String(now.getDate()).padStart(2, "0");
+      const month = String(now.getMonth() + 1).padStart(2, "0");
+      const year = now.getFullYear();
+      link.download = `Sablin_Finance_Backup (${day}.${month}.${year}).json`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -1149,7 +1324,7 @@ function App() {
   }
 
   async function importBackup(file: File) {
-    if (!window.confirm("Импорт заменит все текущие счета, операции, категории, импорты выписок и данные портфеля. Продолжить?")) return;
+    if (!window.confirm("Импорт заменит все текущие финансовые данные, включая цели, бюджеты и отметки календаря. Продолжить?")) return;
     setBackupError("");
     setBackupMessage("");
     setBackupBusy(true);
@@ -1173,11 +1348,12 @@ function App() {
         fetch("/api/assets"),
         fetch("/api/accounts"),
         fetch("/api/categories"),
+        fetch("/api/app-data"),
       ]);
       if (dataResponses.some((item) => !item.ok)) {
         throw new Error("Данные импортированы, но интерфейс не смог обновить их. Перезагрузите страницу.");
       }
-      const [summaryData, transactionsData, assetsData, accountsData, categoriesData] = await Promise.all(
+      const [summaryData, transactionsData, assetsData, accountsData, categoriesData, appData] = await Promise.all(
         dataResponses.map((item) => item.json()),
       );
       setSummary(summaryData);
@@ -1185,6 +1361,11 @@ function App() {
       setAssets(assetsData);
       setAccounts(accountsData);
       setCategories(categoriesData);
+      hydrateAppData(appData as AppDataResponse);
+      setAppDataError("");
+      setAppDataWarning("");
+      setAppDataConflicts([]);
+      setAppDataConflictError("");
       setSelectedAccount(null);
       setStatementImports([]);
       setBackupMessage("Данные из резервной копии восстановлены. Токен T-Invest не входит в копию и остаётся локальным.");
@@ -1193,6 +1374,32 @@ function App() {
     } finally {
       setBackupBusy(false);
     }
+  }
+
+  function keepSqliteAndRemoveLegacyCopies() {
+    const failedKeys: AppDataKey[] = [];
+    const errors: string[] = [];
+    for (const key of appDataConflicts) {
+      try {
+        window.localStorage.removeItem(appDataStorageKeys[key]);
+      } catch (error: unknown) {
+        failedKeys.push(key);
+        errors.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    if (failedKeys.length > 0) {
+      const labels = failedKeys.map((key) => appDataSettingLabels[key]).join(", ");
+      setAppDataConflicts(failedKeys);
+      setAppDataWarning(appDataConflictWarning(failedKeys));
+      setAppDataConflictError(`Не удалось удалить браузерную копию для настроек «${labels}»: ${errors.join("; ")}`);
+      return;
+    }
+
+    setAppDataConflicts([]);
+    setAppDataWarning("");
+    setAppDataConflictError("");
+    setAppDataConflictModalOpen(false);
   }
 
   async function saveAccount(event: FormEvent<HTMLFormElement>) {
@@ -2229,16 +2436,8 @@ function App() {
     } else {
       nextConfirmedDays.add(key);
     }
-    try {
-      window.localStorage.setItem(
-        "sablins-finance-confirmed-no-spend-days",
-        JSON.stringify([...nextConfirmedDays].sort()),
-      );
-      setConfirmedNoSpendDays(nextConfirmedDays);
-      setCalendarConfirmationError("");
-    } catch (error) {
-      setCalendarConfirmationError(error instanceof Error ? error.message : "Не удалось сохранить подтверждение дня");
-    }
+    setConfirmedNoSpendDays(nextConfirmedDays);
+    setCalendarConfirmationError("");
   };
   const overviewMoney = (value: number) => displayCurrency === "USD" && usdRate
     ? formatMoney(value / usdRate, "USD")
@@ -2254,11 +2453,6 @@ function App() {
     setMonthlyBudgetError("");
     if (value.trim() === "") {
       setMonthlyBudget(null);
-      try {
-        window.localStorage.removeItem("sablins-finance-monthly-budget-rub");
-      } catch (error) {
-        setMonthlyBudgetError(error instanceof Error ? error.message : "Не удалось удалить сохранённый лимит");
-      }
       return;
     }
     const amount = Number(value);
@@ -2267,11 +2461,6 @@ function App() {
       return;
     }
     setMonthlyBudget(amount);
-    try {
-      window.localStorage.setItem("sablins-finance-monthly-budget-rub", String(amount));
-    } catch (error) {
-      setMonthlyBudgetError(error instanceof Error ? error.message : "Не удалось сохранить лимит расходов");
-    }
   }
   function openExpenseCategory(category: string) {
     setCategoryFilter(category === "Другие категории" ? "__other__" : category === "Без категории" ? "" : category);
@@ -3100,6 +3289,35 @@ function App() {
         </header>
 
         <div className="mx-auto max-w-[1500px] space-y-5 p-4 md:p-7">
+          {(appDataError || appDataWarning) && (
+            <div role="alert" className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-rose-500/20 bg-rose-500/[0.06] px-3 py-2 text-sm text-rose-500">
+              <span className="min-w-0 flex-1">{[appDataError, appDataWarning].filter(Boolean).join(". ")}</span>
+              <div className="flex shrink-0 flex-wrap gap-2">
+                {appDataWarning && appDataConflicts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppDataConflictError("");
+                      setAppDataConflictModalOpen(true);
+                    }}
+                    className="rounded px-2 py-1 text-xs font-medium hover:bg-rose-500/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-500"
+                  >
+                    Оставить SQLite и удалить копию
+                  </button>
+                )}
+                {appDataWarning && (
+                  <button
+                    type="button"
+                    onClick={() => setAppDataWarning("")}
+                    className="rounded px-2 py-1 text-xs font-medium hover:bg-rose-500/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-500"
+                    aria-label="Скрыть предупреждение о старых настройках"
+                  >
+                    Скрыть
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {activeNav === "Счета" && (
             <section className="space-y-5">
               <div>
@@ -4911,7 +5129,7 @@ function App() {
                     </ResponsiveContainer> : <div className="grid h-full place-items-center text-center text-xs text-zinc-500">Введите месячный лимит или дождитесь появления данных о расходах за предыдущие 6 месяцев.</div>}
                   </div>
                   {monthlyBudgetError && <p role="status" className="mt-2 text-[10px] text-rose-500">{monthlyBudgetError}</p>}
-                  <p className="mt-2 text-[10px] text-zinc-500">{currentYearMonthlyBudgetPlan > 0 ? "Лимит автоматически рассчитан из общего плана расходов на странице «Бюджет»." : monthlyBudget !== null ? "Лимит хранится локально в этом браузере; пунктир показывает его равномерное расходование." : "Без заданного лимита пунктир использует среднемесячные расходы за 6 полных месяцев."}</p>
+                  <p className="mt-2 text-[10px] text-zinc-500">{currentYearMonthlyBudgetPlan > 0 ? "Лимит автоматически рассчитан из общего плана расходов на странице «Бюджет»." : monthlyBudget !== null ? "Лимит хранится в SQLite; пунктир показывает его равномерное расходование." : "Без заданного лимита пунктир использует среднемесячные расходы за 6 полных месяцев."}</p>
                 </Card>
 
                 <Card>
@@ -5983,6 +6201,42 @@ function App() {
           </div>
         );
       })()}
+
+      {appDataConflictModalOpen && appDataConflicts.length > 0 && (
+        <Modal
+          title="Оставить данные в SQLite?"
+          close={() => {
+            setAppDataConflictModalOpen(false);
+            setAppDataConflictError("");
+          }}
+        >
+          <p className="text-sm leading-6 text-zinc-500">
+            В SQLite останутся данные для: {appDataConflicts.map((key) => appDataSettingLabels[key]).join(", ")}.
+            Будут удалены только соответствующие старые копии из хранилища этого браузера. Данные в SQLite не изменятся.
+            Это действие нельзя отменить.
+          </p>
+          {appDataConflictError && <p role="alert" className="mt-3 text-sm text-rose-500">{appDataConflictError}</p>}
+          <div className="mt-5 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setAppDataConflictModalOpen(false);
+                setAppDataConflictError("");
+              }}
+              className="h-9 rounded-lg border border-zinc-200 px-3 text-sm dark:border-white/[0.09]"
+            >
+              Отмена
+            </button>
+            <button
+              type="button"
+              onClick={keepSqliteAndRemoveLegacyCopies}
+              className="h-9 rounded-lg bg-rose-600 px-3 text-sm font-medium text-white"
+            >
+              Удалить старую копию
+            </button>
+          </div>
+        </Modal>
+      )}
 
       {goalDeleteTarget && (
         <Modal title="Удалить цель?" close={() => setGoalDeleteTarget(null)}>

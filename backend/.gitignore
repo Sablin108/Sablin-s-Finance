@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 .venv/
 finance.db
+finance.db-shm
+finance.db-wal

@@ -1,8 +1,11 @@
-from datetime import datetime
-from io import BytesIO
+import asyncio
+import logging
 import math
 import re
-from typing import Literal
+import sqlite3
+from datetime import datetime
+from io import BytesIO
+from typing import Any, Literal
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -17,20 +20,50 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from pypdf import PdfReader
 from sqlalchemy.orm import Session
 
-from database import Base, engine, get_db
-from models import Account, BankStatementImport, BrokerCredential, Category, PortfolioAsset, Transaction
+from automatic_backup import create_database_backup
+from database import Base, DATABASE_PATH, engine, get_db
+from models import Account, AppSetting, BankStatementImport, BrokerCredential, Category, PortfolioAsset, Transaction
 from broker_api import load_tinvest_operations, load_tinvest_portfolio
 from secret_storage import SecretStorageError, decrypt_secret, encrypt_secret
 
 
 app = FastAPI(title="Sablin Finance API", version="1.0.0")
+logger = logging.getLogger(__name__)
+
+
+async def daily_backup_loop():
+    while True:
+        await asyncio.sleep(60 * 60)
+        try:
+            backup_path = create_database_backup("daily", DATABASE_PATH)
+            logger.info("Daily SQLite backup is available at %s", backup_path)
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not create or verify the daily SQLite backup")
+
+
+@app.on_event("shutdown")
+async def stop_daily_backup_loop():
+    backup_task = getattr(app.state, "daily_backup_task", None)
+    if backup_task is not None:
+        backup_task.cancel()
+        try:
+            await backup_task
+        except asyncio.CancelledError:
+            pass
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1):51(7[3-9]|[89]\d)",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+APP_SETTING_DEFAULTS: dict[str, Any] = {
+    "goals": [],
+    "budget_plans": {},
+    "monthly_budget": None,
+    "confirmed_no_spend_days": [],
+}
 
 
 class TransactionCreate(BaseModel):
@@ -153,6 +186,17 @@ class BankOperationCreate(BaseModel):
     date: datetime
 
 
+class AppDataMigration(BaseModel):
+    goals: list[dict[str, Any]] | None = None
+    budget_plans: dict[str, Any] | None = None
+    monthly_budget: float | None = Field(default=None, ge=0)
+    confirmed_no_spend_days: list[str] | None = None
+
+
+class AppDataValue(BaseModel):
+    value: Any
+
+
 class BackupRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -230,6 +274,7 @@ class BackupData(BackupRow):
     bank_statement_imports: list[BackupStatementImport]
     portfolio_assets: list[BackupAsset]
     transactions: list[BackupTransaction]
+    app_settings: dict[str, Any] | None = None
 
 
 class FinanceBackup(BackupRow):
@@ -280,6 +325,142 @@ def validate_backup_data(backup: FinanceBackup) -> None:
     ]
     if any(not math.isfinite(value) for value in numeric_values):
         raise HTTPException(status_code=400, detail="В резервной копии найдены некорректные числовые значения")
+    if data.app_settings is not None:
+        if set(data.app_settings) - set(APP_SETTING_DEFAULTS):
+            raise HTTPException(status_code=400, detail="В резервной копии есть неизвестные настройки приложения")
+        for key, value in data.app_settings.items():
+            try:
+                validate_app_setting(key, value)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail="В резервной копии есть некорректные настройки приложения") from error
+
+
+def validate_app_setting(key: str, value: Any) -> None:
+    if key not in APP_SETTING_DEFAULTS:
+        raise ValueError("Unknown application setting")
+    if key == "goals":
+        if not isinstance(value, list) or any(not isinstance(goal, dict) for goal in value):
+            raise ValueError("Goals must be an array of objects")
+    elif key == "budget_plans":
+        if not isinstance(value, dict) or any(
+            not isinstance(year_plans, dict)
+            or any(
+                not isinstance(plan, dict)
+                or isinstance(plan.get("monthly"), bool)
+                or not isinstance(plan.get("monthly"), (int, float))
+                or not math.isfinite(plan["monthly"])
+                or plan["monthly"] < 0
+                or isinstance(plan.get("reserveYear"), bool)
+                or not isinstance(plan.get("reserveYear"), (int, float))
+                or not math.isfinite(plan["reserveYear"])
+                or plan["reserveYear"] < 0
+                or not isinstance(plan.get("mandatory"), bool)
+                or "includeInIncomeTotal" in plan and not isinstance(plan["includeInIncomeTotal"], bool)
+                for plan in year_plans.values()
+            )
+            for year_plans in value.values()
+        ):
+            raise ValueError("Budget plans have an invalid shape")
+    elif key == "monthly_budget":
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError("Monthly budget must be a nonnegative finite number or null")
+    elif key == "confirmed_no_spend_days":
+        if not isinstance(value, list):
+            raise ValueError("Confirmed no-spend days have an invalid shape")
+        for day in value:
+            if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                raise ValueError("Confirmed no-spend days have an invalid shape")
+            try:
+                valid_day = datetime.strptime(day, "%Y-%m-%d").strftime("%Y-%m-%d") == day
+            except ValueError as error:
+                raise ValueError("Confirmed no-spend days have an invalid shape") from error
+            if not valid_day:
+                raise ValueError("Confirmed no-spend days have an invalid shape")
+
+
+def app_settings_response(db: Session) -> dict[str, Any]:
+    stored = {setting.key: setting.value for setting in db.query(AppSetting).all()}
+    return {
+        "settings": {
+            key: stored[key] if key in stored else default
+            for key, default in APP_SETTING_DEFAULTS.items()
+        },
+        "initialized": {key: key in stored for key in APP_SETTING_DEFAULTS},
+    }
+
+
+@app.get("/api/app-data")
+def get_app_data(db: Session = Depends(get_db)):
+    return app_settings_response(db)
+
+
+@app.post("/api/app-data/import-legacy")
+def import_legacy_app_data(payload: AppDataMigration, db: Session = Depends(get_db)):
+    imported: list[str] = []
+    unchanged: list[str] = []
+    conflicts: list[str] = []
+    try:
+        for key in APP_SETTING_DEFAULTS:
+            if key not in payload.model_fields_set:
+                continue
+            value = getattr(payload, key)
+            if key != "monthly_budget" and value is None:
+                raise HTTPException(status_code=422, detail=f"Некорректные данные настройки {key}")
+            try:
+                validate_app_setting(key, value)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=f"Некорректные данные настройки {key}") from error
+
+            existing = db.get(AppSetting, key)
+            if existing is None:
+                db.add(AppSetting(key=key, value=value))
+                imported.append(key)
+            elif existing.value == value:
+                unchanged.append(key)
+            else:
+                conflicts.append(key)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        **app_settings_response(db),
+        "imported": imported,
+        "unchanged": unchanged,
+        "conflicts": conflicts,
+    }
+
+
+@app.put("/api/app-data/{key}")
+def update_app_data(key: str, payload: AppDataValue, db: Session = Depends(get_db)):
+    if key not in APP_SETTING_DEFAULTS:
+        raise HTTPException(status_code=404, detail="Неизвестная настройка приложения")
+    try:
+        validate_app_setting(key, payload.value)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="Некорректные данные настройки приложения") from error
+
+    setting = db.get(AppSetting, key)
+    if setting is not None and key == "goals" and setting.value != payload.value:
+        try:
+            create_database_backup("before-change", DATABASE_PATH)
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=503,
+                detail="Не удалось создать резервную копию перед изменением целей; данные не изменены",
+            ) from error
+    if setting is None:
+        db.add(AppSetting(key=key, value=payload.value))
+    else:
+        setting.value = payload.value
+    db.commit()
+    return app_settings_response(db)
 
 
 def parse_russian_amount(value: str) -> float:
@@ -405,6 +586,15 @@ def parse_tbank_pdf(pdf_bytes: bytes) -> tuple[list[dict], str | None, str | Non
 
 @app.on_event("startup")
 def startup():
+    database_existed = DATABASE_PATH.is_file()
+    if database_existed:
+        try:
+            backup_path = create_database_backup("daily", DATABASE_PATH)
+            logger.info("Daily SQLite backup is available at %s", backup_path)
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not create or verify the daily SQLite backup")
+            raise
+
     Base.metadata.create_all(bind=engine)
     with engine.begin() as connection:
         account_columns = {row[1] for row in connection.execute(text("PRAGMA table_info(accounts)"))}
@@ -495,6 +685,18 @@ def startup():
             "WHERE category = 'Переводы' AND kind IN ('income', 'expense') "
             "AND (title LIKE 'Перевод на «%' OR title LIKE 'Перевод со счёта «%')"
         ))
+    if not database_existed:
+        try:
+            backup_path = create_database_backup("daily", DATABASE_PATH)
+            logger.info("Initial SQLite backup is available at %s", backup_path)
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not create or verify the initial SQLite backup")
+            raise
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    app.state.daily_backup_task = loop.create_task(daily_backup_loop())
 
 
 @app.get("/api/backup/export")
@@ -505,21 +707,27 @@ def export_backup(db: Session = Depends(get_db)):
             for record in db.query(model).order_by(model.id).all()
         ]
 
+    export_date = datetime.now().astimezone()
+    backup_filename = f"Sablin_Finance_Backup ({export_date.strftime('%d.%m.%Y')}).json"
     backup = {
         "format": "sablins-finance-backup",
         "version": 1,
-        "exported_at": datetime.now().astimezone(),
+        "exported_at": export_date,
         "data": {
             "accounts": rows(Account),
             "categories": rows(Category),
             "bank_statement_imports": rows(BankStatementImport),
             "portfolio_assets": rows(PortfolioAsset),
             "transactions": rows(Transaction),
+            "app_settings": {
+                setting.key: setting.value
+                for setting in db.query(AppSetting).order_by(AppSetting.key).all()
+            },
         },
     }
     return JSONResponse(
         content=jsonable_encoder(backup),
-        headers={"Content-Disposition": 'attachment; filename="sablin-finance-backup.json"'},
+        headers={"Content-Disposition": f'attachment; filename="{backup_filename}"'},
     )
 
 
@@ -548,8 +756,19 @@ async def import_backup(
     validate_backup_data(backup)
 
     try:
+        backup_path = create_database_backup("before-import", DATABASE_PATH)
+        logger.info("Pre-import SQLite backup is available at %s", backup_path)
+    except (OSError, sqlite3.Error) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Не удалось создать резервную копию; импорт отменён, текущие данные не изменены",
+        ) from error
+
+    try:
         for model in (Transaction, BankStatementImport, PortfolioAsset, Category, Account):
             db.query(model).delete(synchronize_session=False)
+        if "app_settings" in backup.data.model_fields_set and backup.data.app_settings is not None:
+            db.query(AppSetting).delete(synchronize_session=False)
 
         data = backup.data
         transaction_kinds_by_category: dict[str, set[str]] = {}
@@ -583,6 +802,11 @@ async def import_backup(
         db.add_all([BankStatementImport(**row.model_dump()) for row in data.bank_statement_imports])
         db.add_all([PortfolioAsset(**row.model_dump()) for row in data.portfolio_assets])
         db.add_all([Transaction(**row.model_dump()) for row in data.transactions])
+        if "app_settings" in data.model_fields_set and data.app_settings is not None:
+            db.add_all([
+                AppSetting(key=key, value=value)
+                for key, value in data.app_settings.items()
+            ])
         db.commit()
     except Exception:
         db.rollback()
@@ -595,6 +819,7 @@ async def import_backup(
             "bank_statement_imports": len(data.bank_statement_imports),
             "portfolio_assets": len(data.portfolio_assets),
             "transactions": len(data.transactions),
+            "app_settings": len(data.app_settings or {}),
         },
         "broker_token_included": False,
     }
